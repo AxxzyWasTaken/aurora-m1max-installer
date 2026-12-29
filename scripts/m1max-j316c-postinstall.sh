@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
 # M1 Max 16-inch MacBook Pro (J316c / T6001) Aurora Linux Post-Install & Bundle Applier
 #
-# Configures a smooth, long-battery daily-driver environment on J316c:
+# Configures a smooth, long-battery daily-driver environment on J316c (Omarchy Mac, Arch/ALARM,
+# Fedora Aurora, Debian/Ubuntu Aurora, and direct Aura Stage-2 EL2 setups):
 #   - Hardware guard (apple,j316c DT compatible check)
-#   - Pre-built kernel + DTB (stock 500-nit or optional 1000-nit XDR) + modules.tar.zst install
-#   - Pre-built ARM64 Mesa Borealis (hk Vulkan + Gallium/Zink) install across host/Flatpak/FEX
+#   - Pre-built kernel + DTB (stock 500-nit or optional 1000-nit XDR) + modules.tar.zst + initramfs
+#   - Auto-detects Aura Stage-2 (update-m1n1 / one-shot aura-try), Omarchy/Aurora Limine, GRUB,
+#     BLS/systemd-boot, and direct Aura stage2-el2.bin without overwriting the fallback kernel
+#   - Pre-built ARM64 Mesa Borealis (hk Vulkan + Gallium/Zink) with fail-safe activation for
+#     Hyprland/Wayland, Vulkan ICD, and Flatpak GL extensions
+#   - Bundled Enclave iMessage client (enclave-messages + imsg + desktop entry + user daemon)
 #   - Bundled aurora-als-brightness daemon (pinned to T6001 E-cores 0-1, zero-jump startup)
 #   - Timestamped rollback backups (/root/aurora-j316c-backup/<tag>) + --rollback restore
 #   - Battery & standby polish: safe s2idle default, zswap (wkdm, max_pool_percent=35),
@@ -27,7 +32,9 @@
 #   --battery-limit PCT         Persist macsmc battery charge limit (60-100, e.g. 80)
 #   --enable-als-brightness     Install/enable aurora-als-brightness (default: auto when bundled)
 #   --no-als-brightness         Skip installing/enabling aurora-als-brightness
-#   --esp-mount PATH            EFI System Partition mountpoint (default: /boot/efi)
+#   --enable-enclave            Install/enable Enclave iMessage + imsg (default: auto when bundled)
+#   --no-enclave                Skip installing Enclave iMessage + imsg
+#   --esp-mount PATH            Override EFI System Partition mountpoint (default: auto-detect)
 #   --dry-run                   Print all actions and checks without modifying the system
 #   --force                     Bypass apple,j316c DT compatible check (testing only)
 #   -h, --help                  Show this help
@@ -42,7 +49,9 @@ XDR_1000NIT=0
 DEEP_SLEEP_TEST=0
 BATTERY_LIMIT=""
 ALS_MODE="auto"
-ESP_MOUNT="/boot/efi"
+ENCLAVE_MODE="auto"
+ESP_MOUNT=""
+DETECTED_ESP=""
 DRY_RUN=0
 FORCE=0
 TAG="j316c-$(date +%Y%m%d-%H%M%S)"
@@ -50,6 +59,9 @@ BACKUP_ROOT="/root/aurora-j316c-backup"
 BACKUP_DIR="${BACKUP_ROOT}/${TAG}"
 TMP_EXTRACT=""
 INSTALLED_KREL=""
+INSTALLED_IMAGE_GZ=""
+INSTALLED_DTB_SRC=""
+INSTALLED_INITRD=""
 
 log()  { printf '[j316c-postinstall] %s\n' "$*"; }
 warn() { printf '[j316c-postinstall] WARN: %s\n' "$*" >&2; }
@@ -71,7 +83,7 @@ run_cmd() {
 }
 
 usage() {
-  sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,41p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [ $# -gt 0 ]; do
@@ -85,6 +97,8 @@ while [ $# -gt 0 ]; do
     --battery-limit) BATTERY_LIMIT="${2:-}"; shift 2 ;;
     --enable-als-brightness) ALS_MODE="enable"; shift ;;
     --no-als-brightness) ALS_MODE="disable"; shift ;;
+    --enable-enclave) ENCLAVE_MODE="enable"; shift ;;
+    --no-enclave) ENCLAVE_MODE="disable"; shift ;;
     --esp-mount) ESP_MOUNT="${2:-}"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     --force) FORCE=1; shift ;;
@@ -131,12 +145,40 @@ require_root() {
   fi
 }
 
+# --- ESP auto-detection ---
+detect_esp_mount() {
+  if [ -n "$ESP_MOUNT" ]; then
+    DETECTED_ESP="$ESP_MOUNT"
+    return 0
+  fi
+
+  local cand
+  for cand in /boot/efi /efi /boot /mnt/esp; do
+    if [ -d "$cand/aurora" ] || [ -d "$cand/m1n1" ] || [ -f "$cand/limine.conf" ] || [ -d "$cand/EFI" ]; then
+      DETECTED_ESP="$cand"
+      return 0
+    fi
+  done
+
+  if command -v findmnt >/dev/null 2>&1; then
+    while IFS= read -r mnt; do
+      [ -n "$mnt" ] || continue
+      if [ -d "$mnt/aurora" ] || [ -d "$mnt/m1n1" ] || [ -d "$mnt/EFI" ] || [ -f "$mnt/limine.conf" ]; then
+        DETECTED_ESP="$mnt"
+        return 0
+      fi
+    done < <(findmnt -rn -t vfat -o TARGET 2>/dev/null || true)
+  fi
+
+  DETECTED_ESP="/boot/efi"
+}
+
 backup_file() {
   local path="$1"
   local safe
   safe="$(printf '%s' "$path" | tr '/' '_')"
   if [ "$DRY_RUN" -eq 1 ]; then
-    if [ -e "$path" ]; then
+    if [ -e "$path" ] || [ -L "$path" ]; then
       printf '  DRY-RUN: backup %s -> %s/%s\n' "$path" "$BACKUP_DIR" "$safe"
     else
       printf '  DRY-RUN: record new file %s in %s/created.list\n' "$path" "$BACKUP_DIR"
@@ -145,10 +187,28 @@ backup_file() {
   fi
   mkdir -p "$BACKUP_DIR"
   if [ -e "$path" ] || [ -L "$path" ]; then
-    cp -a "$path" "${BACKUP_DIR}/${safe}"
-    printf '%s\t%s\n' "$safe" "$path" >> "${BACKUP_DIR}/manifest.tsv"
+    if [ ! -e "${BACKUP_DIR}/${safe}" ] && [ ! -L "${BACKUP_DIR}/${safe}" ]; then
+      cp -a "$path" "${BACKUP_DIR}/${safe}"
+      printf '%s\t%s\n' "$safe" "$path" >> "${BACKUP_DIR}/manifest.tsv"
+    fi
   else
-    printf '%s\n' "$path" >> "${BACKUP_DIR}/created.list"
+    if ! grep -Fqx "$path" "${BACKUP_DIR}/created.list" 2>/dev/null; then
+      printf '%s\n' "$path" >> "${BACKUP_DIR}/created.list"
+    fi
+  fi
+}
+
+stop_user_enclave_service() {
+  local target_user="${SUDO_USER:-}"
+  [ -n "$target_user" ] && [ "$target_user" != "root" ] || return 0
+  local uid
+  uid="$(id -u "$target_user" 2>/dev/null || true)"
+  [ -n "$uid" ] || return 0
+  if [ -S "/run/user/${uid}/bus" ] && command -v systemctl >/dev/null 2>&1; then
+    run_cmd sudo -u "$target_user" \
+      XDG_RUNTIME_DIR="/run/user/${uid}" \
+      DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${uid}/bus" \
+      systemctl --user disable --now enclave-messages.service >/dev/null 2>&1 || true
   fi
 }
 
@@ -158,7 +218,9 @@ do_rollback() {
   if [ ! -f "${dir}/manifest.tsv" ] && [ ! -f "${dir}/created.list" ]; then
     die "Rollback metadata missing in ${dir}"
   fi
+  detect_esp_mount
   log "Restoring files from ${dir}..."
+  stop_user_enclave_service
   if [ -f "${dir}/manifest.tsv" ]; then
     while IFS=$'\t' read -r safe orig; do
       [ -n "$safe" ] && [ -n "$orig" ] || continue
@@ -178,8 +240,12 @@ do_rollback() {
     done < "${dir}/created.list"
   fi
   if [ "$DRY_RUN" -eq 0 ]; then
+    command -v ldconfig >/dev/null 2>&1 && ldconfig || true
+    command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database /usr/local/share/applications >/dev/null 2>&1 || true
     command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload || true
-    regenerate_bootloader
+    regenerate_bootloader ""
+  else
+    printf '  DRY-RUN: run ldconfig, update-desktop-database, systemctl daemon-reload, and refresh bootloader\n'
   fi
   log "Rollback complete. Reboot to return to the previous configuration."
 }
@@ -241,22 +307,312 @@ install_atomic_so() {
   install_atomic_file "$src" "$dst" 0755
 }
 
-regenerate_bootloader() {
-  if command -v update-m1n1 >/dev/null 2>&1; then
-    log "Refreshing m1n1 / ESP stage via update-m1n1"
-    run_cmd update-m1n1 || warn "update-m1n1 returned non-zero; check ESP status"
+compute_bootargs_extra() {
+  local args="user4k=on brcmfmac.roamoff=1 zswap.enabled=1 zswap.compressor=wkdm zswap.zpool=zsmalloc zswap.max_pool_percent=35"
+  if [ "$ENABLE_HDR" -eq 1 ]; then
+    args="${args} appledrm.panel_hdr=1"
   fi
+  if [ "$DEEP_SLEEP_TEST" -eq 1 ]; then
+    args="${args} apple_sleep.deep=1"
+  fi
+  printf '%s\n' "$args"
+}
+
+merge_cmdline_tokens() {
+  local base="$1" extra="$2"
+  python3 - "$base" "$extra" <<'PY'
+import sys
+base_toks = sys.argv[1].split()
+extra_toks = sys.argv[2].split()
+out = []
+seen = set()
+for tok in base_toks + extra_toks:
+    if tok in ("rootwait", "panic=0"):
+        continue
+    key = tok.split("=", 1)[0] if "=" in tok else tok
+    if tok in seen:
+        continue
+    # Replace earlier value of the same tunable key from extra
+    if tok in extra_toks and "=" in tok:
+        out = [x for x in out if not (x.startswith(key + "="))]
+    out.append(tok)
+    seen.add(tok)
+print(" ".join(out))
+PY
+}
+
+stage_direct_aura_el2_trial() {
+  local esp="$1" extra_args="$2"
+  local stage2_base="${esp}/aurora/stage2-el2.bin"
+  [ -f "$stage2_base" ] || return 1
+  [ -n "$INSTALLED_KREL" ] && [ -f "$INSTALLED_IMAGE_GZ" ] && [ -f "$INSTALLED_DTB_SRC" ] || return 1
+
+  local esp_dev esp_uuid root_src root_partuuid root_fstype
+  esp_dev="$(findmnt -rn -o SOURCE --target "$esp" 2>/dev/null || true)"
+  esp_uuid="$(blkid -s PARTUUID -o value "$esp_dev" 2>/dev/null || true)"
+  root_src="$(findmnt -rn -o SOURCE / 2>/dev/null || true)"
+  root_partuuid="$(blkid -s PARTUUID -o value "$root_src" 2>/dev/null || true)"
+  root_fstype="$(findmnt -rn -o FSTYPE / 2>/dev/null || echo ext4)"
+
+  if [ -z "$esp_uuid" ] || [ -z "$root_partuuid" ]; then
+    warn "Could not resolve ESP/root PARTUUID for direct Aura stage2-el2.bin trial; skipping aura-try"
+    return 1
+  fi
+
+  local tag="m1max"
+  local rel_img="aurora/el2/Image-${tag}.gz"
+  local rel_dtb="aurora/el2/t6001-j316c-${tag}.dtb"
+  local rel_initrd="-"
+  local rel_s2="aurora/stage2-el2-${tag}.bin"
+  if [ -n "$INSTALLED_INITRD" ] && [ -f "$INSTALLED_INITRD" ]; then
+    rel_initrd="aurora/el2/initrd-${tag}.img"
+  fi
+
+  local base_cmdline="root=PARTUUID=${root_partuuid} rootfstype=${root_fstype} rw rootdelay=5 console=tty0 no_console_suspend panic=10"
+  if [ -r /proc/cmdline ]; then
+    local live_extra
+    live_extra="$(tr ' ' '\n' < /proc/cmdline | grep -E '^(rootflags=|cryptdevice=|rd\.luks)' | paste -sd' ' - || true)"
+    [ -n "$live_extra" ] && base_cmdline="${base_cmdline} ${live_extra}"
+  fi
+  local full_cmdline
+  full_cmdline="$(merge_cmdline_tokens "$base_cmdline" "$extra_args")"
+  local boot_line="boot=${esp_uuid};${rel_img};${rel_dtb};${rel_initrd}"
+  local args_line="chosen.bootargs=${full_cmdline}"
+
+  log "Staging safe one-shot Aura Stage-2 EL2 trial (${rel_s2}) on ${esp} (daily stage2-el2.bin untouched)"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf '  DRY-RUN: stage %s/%s, %s/%s, initrd=%s\n' "$esp" "$rel_img" "$esp" "$rel_dtb" "$rel_initrd"
+    printf '  DRY-RUN: compose %s/%s (STACKBOTboot= byte-verified) and arm %s/aura-try\n' "$esp" "$rel_s2" "$esp"
+    printf '  DRY-RUN:   %s\n' "$boot_line"
+    printf '  DRY-RUN:   %s\n' "$args_line"
+    return 0
+  fi
+
+  mkdir -p "${esp}/aurora/el2"
+  install_atomic_file "$INSTALLED_IMAGE_GZ" "${esp}/${rel_img}" 0644
+  install_atomic_file "$INSTALLED_DTB_SRC" "${esp}/${rel_dtb}" 0644
+  if [ "$rel_initrd" != "-" ]; then
+    install_atomic_file "$INSTALLED_INITRD" "${esp}/${rel_initrd}" 0644
+  fi
+
+  backup_file "${esp}/${rel_s2}"
+  python3 - "$stage2_base" "${esp}/${rel_s2}.new" "$boot_line" "$args_line" <<'PY'
+import sys
+base_path, out_path, boot_line, args_line = sys.argv[1:5]
+raw = open(base_path, "rb").read()
+idx = raw.rfind(b"STACKBOT")
+if idx < 0:
+    sys.exit("ERROR: stage2-el2.bin does not contain STACKBOT marker")
+base = raw[:idx + len(b"STACKBOT")]
+payload = f"{boot_line}\n{args_line}\n".encode("ascii")
+out = base + payload
+with open(out_path, "wb") as f:
+    f.write(out)
+verify = open(out_path, "rb").read()
+tail = verify[idx:]
+assert tail.startswith(b"STACKBOTboot="), f"bad STACKBOT tail: {tail[:24]!r}"
+assert b"rootwait" not in tail, "rootwait forbidden in aura-try bootargs"
+PY
+  mv -f "${esp}/${rel_s2}.new" "${esp}/${rel_s2}"
+
+  backup_file "${esp}/aura-try"
+  printf 'armed\n%s\n' "$rel_s2" > "${esp}/aura-try.new"
+  sync "${esp}/aura-try.new" 2>/dev/null || sync
+  mv -f "${esp}/aura-try.new" "${esp}/aura-try"
+  sync
+  log "Armed one-shot ${esp}/aura-try -> ${rel_s2} (next reboot boots ${INSTALLED_KREL}; fallback stays stage2-el2.bin)"
+  return 0
+}
+
+update_limine_conf_entry() {
+  local conf="$1" esp="$2" extra_args="$3"
+  [ -f "$conf" ] && [ -n "$INSTALLED_KREL" ] || return 1
+  [ -f "/boot/vmlinuz-${INSTALLED_KREL}" ] && [ -f "/boot/initramfs-${INSTALLED_KREL}.img" ] || return 1
+
+  local dst_dir="${esp}/Aurora/m1max/${INSTALLED_KREL}"
+  local rel_prefix="/Aurora/m1max/${INSTALLED_KREL}"
+  local base_cmdline=""
+  if [ -r /proc/cmdline ]; then
+    base_cmdline="$(cat /proc/cmdline)"
+  else
+    local root_src root_uuid
+    root_src="$(findmnt -rn -o SOURCE / 2>/dev/null || true)"
+    root_uuid="$(blkid -s UUID -o value "$root_src" 2>/dev/null || true)"
+    [ -n "$root_uuid" ] && base_cmdline="root=UUID=${root_uuid} rw"
+  fi
+  local full_cmdline
+  full_cmdline="$(merge_cmdline_tokens "$base_cmdline" "$extra_args")"
+
+  log "Updating Limine boot menu (${conf}) with Aurora M1 Max (${INSTALLED_KREL}) entry (no dtb_path; preserves Aura/U-Boot live DTB)"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf '  DRY-RUN: copy /boot/vmlinuz-%s & /boot/initramfs-%s.img -> %s/\n' "$INSTALLED_KREL" "$INSTALLED_KREL" "$dst_dir"
+    printf '  DRY-RUN: append /Aurora M1 Max (%s) entry to %s (keeping existing entries intact)\n' "$INSTALLED_KREL" "$conf"
+    return 0
+  fi
+
+  local need avail
+  need=$(( $(stat -c '%s' "/boot/vmlinuz-${INSTALLED_KREL}") + $(stat -c '%s' "/boot/initramfs-${INSTALLED_KREL}.img") + 4194304 ))
+  avail="$(df -B1 --output=avail "$esp" 2>/dev/null | tail -n 1 || echo 0)"
+  if [ "${avail:-0}" -lt "$need" ]; then
+    warn "ESP ${esp} has ${avail} bytes free (< ${need} needed for Limine kernel copy); leaving ${conf} unchanged"
+    return 1
+  fi
+
+  install_atomic_file "/boot/vmlinuz-${INSTALLED_KREL}" "${dst_dir}/Image" 0644
+  install_atomic_file "/boot/initramfs-${INSTALLED_KREL}.img" "${dst_dir}/initramfs.img" 0644
+  backup_file "$conf"
+
+  python3 - "$conf" "$INSTALLED_KREL" "$rel_prefix" "$full_cmdline" <<'PY'
+import sys
+conf_path, krel, rel_prefix, cmdline = sys.argv[1:5]
+begin_mark = f"# BEGIN aurora-m1max ({krel})"
+end_mark = f"# END aurora-m1max ({krel})"
+text = open(conf_path, "r", encoding="utf-8", errors="replace").read()
+out_lines = []
+skip = False
+for line in text.splitlines():
+    if line.strip() == begin_mark:
+        skip = True
+        continue
+    if line.strip() == end_mark:
+        skip = False
+        continue
+    if not skip:
+        out_lines.append(line)
+block = [
+    "",
+    begin_mark,
+    f"/Aurora M1 Max ({krel})",
+    "  protocol: linux",
+    f"  path: boot():{rel_prefix}/Image",
+    f"  module_path: boot():{rel_prefix}/initramfs.img",
+    f"  cmdline: {cmdline}",
+    end_mark,
+]
+new_text = "\n".join(out_lines).rstrip() + "\n" + "\n".join(block) + "\n"
+with open(conf_path + ".new", "w", encoding="utf-8") as f:
+    f.write(new_text)
+PY
+  mv -f "${conf}.new" "$conf"
+  sync
+  return 0
+}
+
+write_bls_entry() {
+  local entries_dir="$1" extra_args="$2"
+  [ -d "$entries_dir" ] && [ -n "$INSTALLED_KREL" ] || return 1
+  [ -f "/boot/vmlinuz-${INSTALLED_KREL}" ] || return 1
+
+  local entry_file="${entries_dir}/aurora-m1max-${INSTALLED_KREL}.conf"
+  local linux_prefix="/vmlinuz-${INSTALLED_KREL}"
+  local initrd_prefix="/initramfs-${INSTALLED_KREL}.img"
+  local sample_opts=""
+  local existing
+  existing="$(find "$entries_dir" -maxdepth 1 -name '*.conf' ! -name 'aurora-m1max-*' | head -n 1 || true)"
+  if [ -n "$existing" ] && [ -r "$existing" ]; then
+    if grep -Eq '^linux[[:space:]]+/boot/' "$existing"; then
+      linux_prefix="/boot/vmlinuz-${INSTALLED_KREL}"
+      initrd_prefix="/boot/initramfs-${INSTALLED_KREL}.img"
+    fi
+    sample_opts="$(awk '/^options[[:space:]]+/{sub(/^options[[:space:]]+/, ""); print; exit}' "$existing" || true)"
+  fi
+  if [ -z "$sample_opts" ] && [ -r /proc/cmdline ]; then
+    sample_opts="$(cat /proc/cmdline)"
+  fi
+  local full_opts
+  full_opts="$(merge_cmdline_tokens "$sample_opts" "$extra_args")"
+
+  log "Writing BLS boot entry: ${entry_file}"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf '  DRY-RUN: write %s (linux %s, initrd %s)\n' "$entry_file" "$linux_prefix" "$initrd_prefix"
+    return 0
+  fi
+
+  backup_file "$entry_file"
+  cat > "${entry_file}.new" <<EOF
+title Aurora M1 Max (${INSTALLED_KREL})
+version ${INSTALLED_KREL}
+linux ${linux_prefix}
+initrd ${initrd_prefix}
+options ${full_opts}
+EOF
+  chmod 0644 "${entry_file}.new"
+  mv -f "${entry_file}.new" "$entry_file"
+  return 0
+}
+
+regenerate_bootloader() {
+  local extra_args="${1:-}"
+  detect_esp_mount
+  local handled=0
+
+  # 1. Aura Stage-2 updater (Omarchy Mac / Arch ALARM Aurora / Fedora Aurora)
+  #    On Aura Stage 1 >= 1.0.0b4, update-m1n1 composes m1n1/boot.bin.next with our
+  #    t6001-j316c.dtb and automatically arms one-shot aura-try (safe rollback on failure).
+  if command -v update-m1n1 >/dev/null 2>&1; then
+    log "Refreshing Aura Stage-2 (m1n1/boot.bin + DTB + one-shot aura-try if supported) via update-m1n1"
+    run_cmd update-m1n1 || warn "update-m1n1 returned non-zero; check ESP and /usr/lib/modules/*/dtbs"
+  fi
+
+  # 2. Omarchy Mac / Aurora Limine boot menu
+  if [ -x /usr/lib/aurora/aurora-limine-update ] && [ -f "${DETECTED_ESP}/Aurora/limine/state" ]; then
+    log "Refreshing Aurora Limine menu via /usr/lib/aurora/aurora-limine-update"
+    run_cmd /usr/lib/aurora/aurora-limine-update && handled=1 || warn "aurora-limine-update returned non-zero"
+  elif command -v omarchy-mac-boot-update >/dev/null 2>&1; then
+    log "Refreshing Omarchy Mac boot menu via omarchy-mac-boot-update"
+    run_cmd omarchy-mac-boot-update && handled=1 || warn "omarchy-mac-boot-update returned non-zero"
+  elif command -v limine-update >/dev/null 2>&1; then
+    log "Refreshing Limine boot menu via limine-update"
+    run_cmd limine-update && handled=1 || warn "limine-update returned non-zero"
+  else
+    local lconf=""
+    for cand in "${DETECTED_ESP}/limine.conf" "${DETECTED_ESP}/EFI/limine/limine.conf" "/boot/limine.conf"; do
+      if [ -f "$cand" ]; then
+        lconf="$cand"
+        break
+      fi
+    done
+    if [ -n "$lconf" ] && [ -n "$INSTALLED_KREL" ]; then
+      update_limine_conf_entry "$lconf" "$DETECTED_ESP" "$extra_args" && handled=1 || true
+    fi
+  fi
+
+  # 3. GRUB (Arch/ALARM Aurora, Fedora Aurora, Debian/Ubuntu Aurora)
   if command -v grub2-mkconfig >/dev/null 2>&1 && [ -f /boot/grub2/grub.cfg ]; then
     log "Regenerating /boot/grub2/grub.cfg"
     run_cmd grub2-mkconfig -o /boot/grub2/grub.cfg
+    handled=1
   elif command -v grub-mkconfig >/dev/null 2>&1 && [ -f /boot/grub/grub.cfg ]; then
     log "Regenerating /boot/grub/grub.cfg"
     run_cmd grub-mkconfig -o /boot/grub/grub.cfg
+    handled=1
   elif command -v update-grub >/dev/null 2>&1; then
     log "Regenerating GRUB via update-grub"
     run_cmd update-grub
-  else
-    warn "No grub2-mkconfig/grub-mkconfig/update-grub found; update bootloader entry manually if needed"
+    handled=1
+  fi
+
+  # 4. BLS / systemd-boot entries (Fedora BLS or systemd-boot on ESP)
+  if [ -n "$INSTALLED_KREL" ]; then
+    if [ -d /boot/loader/entries ]; then
+      write_bls_entry /boot/loader/entries "$extra_args" && handled=1 || true
+    elif [ -d "${DETECTED_ESP}/loader/entries" ]; then
+      write_bls_entry "${DETECTED_ESP}/loader/entries" "$extra_args" && handled=1 || true
+    fi
+  fi
+
+  # 5. Direct Aura Stage-2 EL2 (ESP/aurora/stage2-el2.bin + one-shot aura-try)
+  if [ "$handled" -eq 0 ] && [ -f "${DETECTED_ESP}/aurora/stage2-el2.bin" ]; then
+    stage_direct_aura_el2_trial "$DETECTED_ESP" "$extra_args" && handled=1 || true
+  fi
+
+  if [ "$handled" -eq 0 ]; then
+    if [ -n "$INSTALLED_KREL" ]; then
+      warn "No Limine, GRUB, BLS, or direct Aura stage2-el2.bin config detected at ${DETECTED_ESP}."
+      warn "Kernel and initramfs are installed at /boot/vmlinuz-${INSTALLED_KREL} and /boot/initramfs-${INSTALLED_KREL}.img; wire them into your bootloader manually."
+    else
+      log "Bootloader refresh skipped (no Limine/GRUB/BLS/stage2-el2 config detected)."
+    fi
   fi
 }
 
@@ -296,18 +652,228 @@ resolve_bundle_root() {
   printf '%s\n' ""
 }
 
+detect_max_dtb_abi() {
+  local max_abi=1
+  local f val
+  for f in /usr/lib/modules/*/dtb-abi /lib/modules/*/dtb-abi; do
+    [ -r "$f" ] || continue
+    val="$(tr -d '[:space:]' < "$f")"
+    if [[ "$val" =~ ^[0-9]+$ ]] && [ "$val" -gt "$max_abi" ]; then
+      max_abi="$val"
+    fi
+  done
+  printf '%s\n' "$max_abi"
+}
+
+activate_mesa_runtime() {
+  local icd_src="/opt/aurora-mesa/share/vulkan/icd.d/aurora_icd.aarch64.json"
+  local vk_files="$icd_src"
+  if [ -f /usr/share/vulkan/icd.d/lvp_icd.aarch64.json ]; then
+    vk_files="${vk_files}:/usr/share/vulkan/icd.d/lvp_icd.aarch64.json"
+  fi
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf '  DRY-RUN: verify ldd on /opt/aurora-mesa/lib/{libvulkan_aurora.so,libEGL_mesa.so.0}\n'
+    printf '  DRY-RUN: write /etc/ld.so.conf.d/00-aurora-mesa.conf (/opt/aurora-mesa/lib) + ldconfig\n'
+    printf '  DRY-RUN: install /etc/vulkan/icd.d/00-aurora_icd.aarch64.json\n'
+    printf '  DRY-RUN: write /etc/environment.d/60-aurora-mesa.conf & /etc/profile.d/60-aurora-mesa.sh (VK_DRIVER_FILES, LIBGL_DRIVERS_PATH, GBM_BACKENDS_PATH)\n'
+    return 0
+  fi
+
+  # Fail-safe linkage check before exposing /opt/aurora-mesa/lib globally
+  local ldd_ok=1
+  if [ -f /opt/aurora-mesa/lib/libvulkan_aurora.so ]; then
+    if LD_LIBRARY_PATH=/opt/aurora-mesa/lib ldd /opt/aurora-mesa/lib/libvulkan_aurora.so 2>/dev/null | grep -q "not found"; then
+      warn "ldd reported missing shared lib on /opt/aurora-mesa/lib/libvulkan_aurora.so; skipping global Mesa activation"
+      ldd_ok=0
+    fi
+  fi
+  if [ -f /opt/aurora-mesa/lib/libEGL_mesa.so.0 ]; then
+    if LD_LIBRARY_PATH=/opt/aurora-mesa/lib ldd /opt/aurora-mesa/lib/libEGL_mesa.so.0 2>/dev/null | grep -q "not found"; then
+      warn "ldd reported missing shared lib on /opt/aurora-mesa/lib/libEGL_mesa.so.0; skipping global ld.so.conf activation"
+      ldd_ok=0
+    fi
+  fi
+
+  if [ "$ldd_ok" -eq 1 ]; then
+    local ldconf="/etc/ld.so.conf.d/00-aurora-mesa.conf"
+    mkdir -p /etc/ld.so.conf.d
+    backup_file "$ldconf"
+    printf '/opt/aurora-mesa/lib\n' > "${ldconf}.new"
+    chmod 0644 "${ldconf}.new"
+    mv -f "${ldconf}.new" "$ldconf"
+    command -v ldconfig >/dev/null 2>&1 && ldconfig || true
+    log "Activated /opt/aurora-mesa/lib via ${ldconf} + ldconfig"
+
+    if [ -f "$icd_src" ]; then
+      install_atomic_file "$icd_src" "/etc/vulkan/icd.d/00-aurora_icd.aarch64.json" 0644
+    fi
+
+    # Systemd user session / Hyprland / Wayland environment drop-in (Omarchy, Arch, Fedora, Debian)
+    local envd="/etc/environment.d/60-aurora-mesa.conf"
+    mkdir -p /etc/environment.d
+    backup_file "$envd"
+    cat > "${envd}.new" <<EOF
+# Managed by m1max-j316c-postinstall.sh (Mesa Borealis runtime for Hyprland/Wayland/Vulkan)
+VK_DRIVER_FILES=${vk_files}
+LIBGL_DRIVERS_PATH=/opt/aurora-mesa/lib/dri
+GBM_BACKENDS_PATH=/opt/aurora-mesa/lib/gbm
+EOF
+    chmod 0644 "${envd}.new"
+    mv -f "${envd}.new" "$envd"
+
+    # Login shell fallback
+    local prof="/etc/profile.d/60-aurora-mesa.sh"
+    mkdir -p /etc/profile.d
+    backup_file "$prof"
+    cat > "${prof}.new" <<EOF
+# Managed by m1max-j316c-postinstall.sh (Mesa Borealis runtime)
+export VK_DRIVER_FILES="\${VK_DRIVER_FILES:-${vk_files}}"
+export LIBGL_DRIVERS_PATH="\${LIBGL_DRIVERS_PATH:-/opt/aurora-mesa/lib/dri}"
+export GBM_BACKENDS_PATH="\${GBM_BACKENDS_PATH:-/opt/aurora-mesa/lib/gbm}"
+EOF
+    chmod 0644 "${prof}.new"
+    mv -f "${prof}.new" "$prof"
+    log "Configured Mesa Borealis environment (${envd} + ${prof})"
+  fi
+}
+
+install_enclave_bundle() {
+  local root="$1"
+  [ "$ENCLAVE_MODE" != "disable" ] || { log "Skipping Enclave iMessage (--no-enclave)"; return 0; }
+  if [ ! -f "${root}/bin/enclave-messages" ]; then
+    [ "$ENCLAVE_MODE" = "enable" ] && warn "Bundled bin/enclave-messages not found in ${root}"
+    return 0
+  fi
+
+  check_elf_arch "${root}/bin/enclave-messages" "AArch64"
+  if [ -f "${root}/bin/imsg" ]; then
+    check_elf_arch "${root}/bin/imsg" "AArch64"
+  fi
+
+  log "Installing Enclave iMessage client (enclave-messages + imsg + desktop entry + user daemon)..."
+  install_atomic_file "${root}/bin/enclave-messages" "/usr/local/bin/enclave-messages" 0755
+  if [ -f "${root}/bin/imsg" ]; then
+    install_atomic_file "${root}/bin/imsg" "/usr/local/bin/imsg" 0755
+  fi
+
+  local desktop_dst="/usr/local/share/applications/enclave-messages.desktop"
+  if [ -f "${root}/bin/enclave-messages.desktop" ]; then
+    install_atomic_file "${root}/bin/enclave-messages.desktop" "$desktop_dst" 0644
+  else
+    backup_file "$desktop_dst"
+    if [ "$DRY_RUN" -eq 1 ]; then
+      printf '  DRY-RUN: write %s\n' "$desktop_dst"
+    else
+      mkdir -p "$(dirname "$desktop_dst")"
+      cat > "${desktop_dst}.new" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Enclave
+GenericName=iMessage Client
+Comment=Native iMessage client for Apple Silicon Linux
+Exec=/usr/local/bin/enclave-messages
+Icon=enclave-messages
+Terminal=false
+Categories=Network;InstantMessaging;Chat;
+Keywords=iMessage;Messages;Chat;SMS;Apple;Enclave;
+StartupWMClass=enclave-messages
+EOF
+      chmod 0644 "${desktop_dst}.new"
+      mv -f "${desktop_dst}.new" "$desktop_dst"
+    fi
+  fi
+
+  local svc_dst="/usr/lib/systemd/user/enclave-messages.service"
+  if [ -f "${root}/bin/enclave-messages.service" ]; then
+    install_atomic_file "${root}/bin/enclave-messages.service" "$svc_dst" 0644
+  else
+    backup_file "$svc_dst"
+    if [ "$DRY_RUN" -eq 1 ]; then
+      printf '  DRY-RUN: write %s (ExecStart=/usr/local/bin/enclave-messages --daemon)\n' "$svc_dst"
+    else
+      mkdir -p "$(dirname "$svc_dst")"
+      cat > "${svc_dst}.new" <<'EOF'
+[Unit]
+Description=Enclave Background Sync Daemon
+Documentation=https://github.com/AxxzyWasTaken/enclave-messages
+After=network-online.target graphical-session.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/enclave-messages --daemon
+Restart=on-failure
+RestartSec=5
+Nice=5
+IOSchedulingClass=best-effort
+MemoryHigh=128M
+MemoryMax=256M
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
+EOF
+      chmod 0644 "${svc_dst}.new"
+      mv -f "${svc_dst}.new" "$svc_dst"
+    fi
+  fi
+
+  if [ "$DRY_RUN" -eq 0 ]; then
+    command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database /usr/local/share/applications >/dev/null 2>&1 || true
+  fi
+
+  # Enable the user service cleanly for $SUDO_USER without launching any GUI as root
+  local target_user="${SUDO_USER:-}"
+  if [ -n "$target_user" ] && [ "$target_user" != "root" ]; then
+    local uid user_home
+    uid="$(id -u "$target_user" 2>/dev/null || true)"
+    user_home="$(getent passwd "$target_user" | cut -d: -f6 || true)"
+    if [ -n "$uid" ] && [ -S "/run/user/${uid}/bus" ] && command -v systemctl >/dev/null 2>&1; then
+      log "Enabling user service enclave-messages.service for ${target_user}"
+      if [ "$DRY_RUN" -eq 1 ]; then
+        printf '  DRY-RUN: systemctl --user (as %s) daemon-reload && enable --now enclave-messages.service\n' "$target_user"
+      else
+        sudo -u "$target_user" \
+          XDG_RUNTIME_DIR="/run/user/${uid}" \
+          DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${uid}/bus" \
+          systemctl --user daemon-reload >/dev/null 2>&1 || true
+        sudo -u "$target_user" \
+          XDG_RUNTIME_DIR="/run/user/${uid}" \
+          DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${uid}/bus" \
+          systemctl --user enable --now enclave-messages.service >/dev/null 2>&1 || \
+          warn "Could not start user service enclave-messages.service right now; it will start on next login"
+      fi
+    elif [ -n "$user_home" ] && [ -d "$user_home" ]; then
+      local wants_dir="${user_home}/.config/systemd/user/default.target.wants"
+      local link_path="${wants_dir}/enclave-messages.service"
+      log "Staging user service enable symlink for ${target_user}: ${link_path}"
+      backup_file "$link_path"
+      if [ "$DRY_RUN" -eq 1 ]; then
+        printf '  DRY-RUN: ln -sfn %s %s (owned by %s)\n' "$svc_dst" "$link_path" "$target_user"
+      else
+        sudo -u "$target_user" mkdir -p "$wants_dir"
+        sudo -u "$target_user" ln -sfn "$svc_dst" "$link_path"
+      fi
+    fi
+  else
+    log "Enclave user service installed at ${svc_dst} (enable as your user with: systemctl --user enable --now enclave-messages.service)"
+  fi
+}
+
 apply_bundle_root() {
   local root="$1"
   if [ -z "$root" ]; then
     if [ -n "$OVERLAY_PATH" ] && [ "$DRY_RUN" -eq 1 ]; then
-      log "DRY-RUN: would extract ${OVERLAY_PATH}, check ESP with fsck.vfat -n, install kernel + DTB (xdr_1000nit=${XDR_1000NIT}) + modules.tar.zst, deploy ARM64 Mesa libs (ELF/PT_TLS/ldd checks), and install aurora-als-brightness."
+      log "DRY-RUN: would extract ${OVERLAY_PATH}, check ESP with fsck.vfat -n, install kernel + DTB (xdr_1000nit=${XDR_1000NIT}) + modules.tar.zst + initramfs, deploy & activate ARM64 Mesa Borealis, install aurora-als-brightness, and install Enclave iMessage + imsg."
     fi
     return 0
   fi
 
-  log "Applying J316c release bundle from: ${root}"
+  detect_esp_mount
+  log "Applying J316c release bundle from: ${root} (detected ESP: ${DETECTED_ESP})"
 
-  # 1. Kernel + DTB (500-nit stock or optional 1000-nit XDR) + modules
+  # 1. Kernel + DTB (500-nit stock or optional 1000-nit XDR) + modules + initramfs
   local dtb_src="${root}/kernel/t6001-j316c.dtb"
   if [ "$XDR_1000NIT" -eq 1 ] && [ -f "${root}/kernel/t6001-j316c-1000nit.dtb" ]; then
     dtb_src="${root}/kernel/t6001-j316c-1000nit.dtb"
@@ -318,32 +884,22 @@ apply_bundle_root() {
 
   if [ -f "${root}/kernel/Image.gz" ] && [ -f "$dtb_src" ]; then
     local krel
-    krel="$(cat "${root}/kernel/kernel.release" 2>/dev/null || echo "7.4.0-j316c-m1max-1")"
+    krel="$(tr -d '[:space:]' < "${root}/kernel/kernel.release" 2>/dev/null || echo "7.4.0-j316c-m1max-1+")"
     INSTALLED_KREL="$krel"
+    INSTALLED_IMAGE_GZ="${root}/kernel/Image.gz"
+    INSTALLED_DTB_SRC="$dtb_src"
     log "Installing kernel ${krel} + apple/t6001-j316c.dtb"
 
-    if mountpoint -q "$ESP_MOUNT" 2>/dev/null; then
+    if mountpoint -q "$DETECTED_ESP" 2>/dev/null; then
       local esp_dev
-      esp_dev="$(findmnt -n -o SOURCE "$ESP_MOUNT" || true)"
+      esp_dev="$(findmnt -n -o SOURCE "$DETECTED_ESP" || true)"
       if [ -n "$esp_dev" ] && command -v fsck.vfat >/dev/null 2>&1; then
         log "Running read-only fsck.vfat check on ${esp_dev}"
         run_cmd fsck.vfat -n "$esp_dev" || warn "fsck.vfat reported issues on ${esp_dev}; check before rebooting"
       fi
     fi
 
-    install_atomic_file "${root}/kernel/Image.gz" "/boot/vmlinuz-${krel}" 0644
-    install_atomic_file "$dtb_src" "/boot/dtb-${krel}/apple/t6001-j316c.dtb" 0644
-    if [ -f "${root}/kernel/config.gz" ]; then
-      if [ "$DRY_RUN" -eq 1 ]; then
-        printf '  DRY-RUN: extract config.gz -> /boot/config-%s\n' "$krel"
-      else
-        backup_file "/boot/config-${krel}"
-        gzip -dc "${root}/kernel/config.gz" > "/boot/config-${krel}.new"
-        chmod 0644 "/boot/config-${krel}.new"
-        mv -f "/boot/config-${krel}.new" "/boot/config-${krel}"
-      fi
-    fi
-
+    # Extract modules first so /usr/lib/modules/${krel} exists for Arch/Omarchy metadata
     if [ -f "${root}/kernel/modules.tar.zst" ]; then
       log "Extracting kernel modules for ${krel}"
       if [ "$DRY_RUN" -eq 1 ]; then
@@ -358,28 +914,83 @@ apply_bundle_root() {
       run_cmd depmod -a "$krel"
     fi
 
-    # Build initramfs so the new kernel is immediately bootable on Fedora/Arch/Debian
+    # Install uncompressed ARM64 Image to /boot/vmlinuz-${krel} AND /usr/lib/modules/${krel}/vmlinuz
+    # Uncompressed Image with CONFIG_EFI_STUB=y boots cleanly across Limine, GRUB, U-Boot, and BLS.
     if [ "$DRY_RUN" -eq 1 ]; then
-      printf '  DRY-RUN: generate initramfs for %s (dracut / mkinitcpio / update-initramfs)\n' "$krel"
+      printf '  DRY-RUN: decompress %s/kernel/Image.gz -> /boot/vmlinuz-%s and /usr/lib/modules/%s/vmlinuz\n' "$root" "$krel" "$krel"
     else
-      if command -v dracut >/dev/null 2>&1; then
-        log "Generating initramfs with dracut for ${krel}"
-        dracut --force --kver "$krel" "/boot/initramfs-${krel}.img" || warn "dracut failed; check /boot/initramfs-${krel}.img"
-      elif command -v mkinitcpio >/dev/null 2>&1; then
+      backup_file "/boot/vmlinuz-${krel}"
+      gzip -dc "${root}/kernel/Image.gz" > "/boot/vmlinuz-${krel}.new"
+      chmod 0644 "/boot/vmlinuz-${krel}.new"
+      mv -f "/boot/vmlinuz-${krel}.new" "/boot/vmlinuz-${krel}"
+      log "Installed uncompressed ARM64 kernel image: /boot/vmlinuz-${krel}"
+
+      if [ -d "/usr/lib/modules/${krel}" ]; then
+        install_atomic_file "/boot/vmlinuz-${krel}" "/usr/lib/modules/${krel}/vmlinuz" 0644
+      fi
+    fi
+
+    # Install chosen DTB to all distro/update-m1n1 lookup paths:
+    #   - /boot/dtb-${krel}/apple/t6001-j316c.dtb      (Fedora / legacy)
+    #   - /usr/lib/modules/${krel}/dtbs/t6001-j316c.dtb (Arch / Omarchy update-m1n1)
+    #   - /usr/lib/modules/${krel}/dtb/apple/t6001-j316c.dtb (Fedora update-m1n1)
+    install_atomic_file "$dtb_src" "/boot/dtb-${krel}/apple/t6001-j316c.dtb" 0644
+    if [ "$DRY_RUN" -eq 1 ] || [ -d "/usr/lib/modules/${krel}" ]; then
+      install_atomic_file "$dtb_src" "/usr/lib/modules/${krel}/dtbs/t6001-j316c.dtb" 0644
+      install_atomic_file "$dtb_src" "/usr/lib/modules/${krel}/dtb/apple/t6001-j316c.dtb" 0644
+
+      local abi_gen
+      abi_gen="$(detect_max_dtb_abi)"
+      if [ "$DRY_RUN" -eq 1 ]; then
+        printf '  DRY-RUN: write /usr/lib/modules/%s/pkgbase (%s) and dtb-abi (%s)\n' "$krel" "$krel" "$abi_gen"
+      else
+        backup_file "/usr/lib/modules/${krel}/pkgbase"
+        printf '%s\n' "$krel" > "/usr/lib/modules/${krel}/pkgbase"
+        backup_file "/usr/lib/modules/${krel}/dtb-abi"
+        printf '%s\n' "$abi_gen" > "/usr/lib/modules/${krel}/dtb-abi"
+      fi
+    fi
+
+    if [ -f "${root}/kernel/config.gz" ]; then
+      if [ "$DRY_RUN" -eq 1 ]; then
+        printf '  DRY-RUN: extract config.gz -> /boot/config-%s\n' "$krel"
+      else
+        backup_file "/boot/config-${krel}"
+        gzip -dc "${root}/kernel/config.gz" > "/boot/config-${krel}.new"
+        chmod 0644 "/boot/config-${krel}.new"
+        mv -f "/boot/config-${krel}.new" "/boot/config-${krel}"
+        if [ -d "/usr/lib/modules/${krel}" ]; then
+          install_atomic_file "/boot/config-${krel}" "/usr/lib/modules/${krel}/config" 0644
+        fi
+      fi
+    fi
+
+    # Build initramfs (mandatory for Btrfs root on Omarchy/Arch, LUKS, etc.)
+    local initrd_out="/boot/initramfs-${krel}.img"
+    INSTALLED_INITRD="$initrd_out"
+    if [ "$DRY_RUN" -eq 1 ]; then
+      printf '  DRY-RUN: generate initramfs %s (mkinitcpio / dracut / update-initramfs)\n' "$initrd_out"
+    else
+      backup_file "$initrd_out"
+      if command -v mkinitcpio >/dev/null 2>&1; then
         log "Generating initramfs with mkinitcpio for ${krel}"
-        mkinitcpio -k "$krel" -g "/boot/initramfs-${krel}.img" || warn "mkinitcpio failed; check /boot/initramfs-${krel}.img"
+        mkinitcpio -k "$krel" -g "$initrd_out" || warn "mkinitcpio failed; check ${initrd_out}"
+      elif command -v dracut >/dev/null 2>&1; then
+        log "Generating initramfs with dracut for ${krel}"
+        dracut --force --kver "$krel" "$initrd_out" || warn "dracut failed; check ${initrd_out}"
       elif command -v update-initramfs >/dev/null 2>&1; then
         log "Generating initramfs with update-initramfs for ${krel}"
         update-initramfs -c -k "$krel" || warn "update-initramfs failed"
+        [ -f "/boot/initrd.img-${krel}" ] && INSTALLED_INITRD="/boot/initrd.img-${krel}"
       else
-        warn "No dracut/mkinitcpio/update-initramfs found; generate initramfs for ${krel} manually if needed"
+        warn "No mkinitcpio/dracut/update-initramfs found; generate initramfs for ${krel} manually if needed"
       fi
     fi
   else
     log "No kernel payload in bundle; skipping kernel install"
   fi
 
-  # 2. Mesa Borealis ARM64 libraries (host + Flatpak aarch64 + FEX paths)
+  # 2. Mesa Borealis ARM64 libraries (host + Flatpak aarch64 + Hyprland/Vulkan activation)
   if [ -d "${root}/mesa/lib" ]; then
     log "Verifying and installing pre-built ARM64 Mesa Borealis libraries..."
     local vk_so="${root}/mesa/lib/libvulkan_aurora.so"
@@ -389,13 +1000,13 @@ apply_bundle_root() {
       install_atomic_file "$vk_so" "/opt/aurora-mesa/lib/libvulkan_aurora.so" 0755
       install_atomic_so "$vk_so" "/var/lib/flatpak/extension/org.freedesktop.Platform.GL.aurora/aarch64/25.08/lib/libvulkan_aurora.so"
       install_atomic_so "$vk_so" "/var/lib/flatpak/extension/org.freedesktop.Platform.GL.aurora/aarch64/26.08/lib/libvulkan_aurora.so"
-      install_atomic_so "$vk_so" "/usr/lib64/libvulkan_aurora.so"
-      install_atomic_so "$vk_so" "/usr/lib/aarch64-linux-gnu/libvulkan_aurora.so"
-      if [ "$DRY_RUN" -eq 0 ] && [ -f "/opt/aurora-mesa/lib/libvulkan_aurora.so" ]; then
-        if ldd /opt/aurora-mesa/lib/libvulkan_aurora.so 2>/dev/null | grep -q "not found"; then
-          warn "ldd reported missing shared lib on /opt/aurora-mesa/lib/libvulkan_aurora.so; verify distro Vulkan deps"
+      # Also refresh libvulkan_asahi.so inside Flatpak GL extensions when that filename is used
+      for fp_ver in 25.08 26.08; do
+        local fp_asahi="/var/lib/flatpak/extension/org.freedesktop.Platform.GL.aurora/aarch64/${fp_ver}/lib/libvulkan_asahi.so"
+        if [ -f "$fp_asahi" ]; then
+          install_atomic_file "$vk_so" "$fp_asahi" 0755
         fi
-      fi
+      done
     fi
 
     for so in "${root}"/mesa/lib/*.so*; do
@@ -451,6 +1062,8 @@ apply_bundle_root() {
         install_atomic_file "$ej" "/opt/aurora-mesa/share/glvnd/egl_vendor.d/$(basename "$ej")" 0644
       done
     fi
+
+    activate_mesa_runtime
   fi
 
   # 3. Bundled aurora-als-brightness ARM64 binary + J316c E-core systemd unit + default config
@@ -466,35 +1079,34 @@ apply_bundle_root() {
     fi
     ALS_MODE="enable"
   fi
+
+  # 4. Bundled Enclave iMessage client + imsg CLI + desktop entry + user systemd service
+  install_enclave_bundle "$root"
 }
 
 configure_bootargs() {
-  local args="user4k=on brcmfmac.roamoff=1 zswap.enabled=1 zswap.compressor=wkdm zswap.zpool=zsmalloc zswap.max_pool_percent=35"
-  if [ "$ENABLE_HDR" -eq 1 ]; then
-    args="${args} appledrm.panel_hdr=1"
-  fi
+  local args
+  args="$(compute_bootargs_extra)"
   if [ "$DEEP_SLEEP_TEST" -eq 1 ]; then
-    args="${args} apple_sleep.deep=1"
     warn "Opt-in --deep-sleep-test enabled (dry-run only: apple_sleep.deep=1; untested_commit=1 is NOT set)."
   fi
 
   local dropin="/etc/default/grub.d/60-m1max-j316c.cfg"
-  log "Configuring GRUB bootargs drop-in: ${dropin}"
+  log "Configuring kernel bootargs drop-in (read by GRUB and aurora-limine-cmdline): ${dropin}"
   log "  Bootargs: ${args}"
 
   if [ "$DRY_RUN" -eq 1 ]; then
     printf '  DRY-RUN: write %s with GRUB_CMDLINE_LINUX_DEFAULT+="%s"\n' "$dropin" "$args"
-    return 0
-  fi
-
-  mkdir -p /etc/default/grub.d
-  backup_file "$dropin"
-  cat > "$dropin" <<EOF
+  else
+    mkdir -p /etc/default/grub.d
+    backup_file "$dropin"
+    cat > "$dropin" <<EOF
 # Managed by m1max-j316c-postinstall.sh (M1 Max 16-inch J316c / T6001)
 GRUB_CMDLINE_LINUX_DEFAULT="\${GRUB_CMDLINE_LINUX_DEFAULT} ${args}"
 EOF
+  fi
 
-  regenerate_bootloader
+  regenerate_bootloader "$args"
 }
 
 configure_battery_and_sysctl() {

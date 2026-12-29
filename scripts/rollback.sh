@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Atomic rollback helper for M1 Max 16-inch (J316c / T6001) post-install snapshots
+# Restores kernel/bootloader configs (Aura/Limine/GRUB/BLS), Mesa Borealis activation,
+# Enclave iMessage (enclave-messages + imsg + user daemon), and ALS brightness settings.
 #
 # Usage:
 #   sudo ./rollback.sh                  # Restores the most recent backup in /root/aurora-j316c-backup/
