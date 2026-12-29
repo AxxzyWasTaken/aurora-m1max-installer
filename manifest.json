@@ -1,0 +1,264 @@
+{
+  "schema_version": 1,
+  "generated_date": "2026-12-29",
+  "board": {
+    "board_id": "j316c",
+    "soc": "t6001",
+    "gpu": "g13c",
+    "model_name": "MacBook Pro 16-inch (M1 Max, 2021)",
+    "compatible": "apple,j316c",
+    "dtb_target": "apple/t6001-j316c.dtb",
+    "stub_macos": "13.5",
+    "stub_build": "22G74",
+    "min_macos": "12.0",
+    "wifi_board_type": "apple,madagascar",
+    "speaker_aid": 9,
+    "als_iio_name": "aop-sensors-als",
+    "mesacal_firmware": "apple/mesacal-j316c.bin"
+  },
+  "linux_base_ref": "upstream/main",
+  "linux_base_sha": "8d0c39ffc7e85",
+  "mesa_base_ref": "upstream/aurora-wip",
+  "mesa_base_sha": "fee39ac793aa",
+  "bootargs": {
+    "default_args": [
+      "user4k=on",
+      "brcmfmac.roamoff=1",
+      "zswap.enabled=1",
+      "zswap.compressor=wkdm",
+      "zswap.zpool=zsmalloc",
+      "zswap.max_pool_percent=35"
+    ],
+    "hdr_opt_in": [
+      "appledrm.panel_hdr=1"
+    ],
+    "untested_deep_sleep_dryrun": [
+      "apple_sleep.deep=1"
+    ],
+    "untested_deep_sleep_commit": [
+      "apple_sleep.deep=1",
+      "apple_sleep.untested_commit=1",
+      "mem_sleep_default=deep"
+    ],
+    "exp272_drm_aurora": [
+      "drm_aurora.g13_g14_support=1"
+    ]
+  },
+  "required_firmware": [
+    "brcm/brcmfmac4387c2-pcie.apple,madagascar.bin",
+    "brcm/brcmfmac4387c2-pcie.apple,madagascar.txt",
+    "brcm/brcmfmac4387c2-pcie.apple,madagascar.clm_blob",
+    "brcm/brcmfmac4387c2-pcie.apple,madagascar.txcap_blob",
+    "apple/aop-als-cal.bin",
+    "apple/mesacal-j316c.bin"
+  ],
+  "required_packages": [
+    "aurora-audio",
+    "aurora-sep",
+    "aurora-touchid-rearm",
+    "aurora-kbd-light",
+    "fprintd-aurora",
+    "libfprint-aurora",
+    "power-profiles-daemon"
+  ],
+  "required_units": [
+    "aurora-sep.service",
+    "aurora-touchid-rearm.socket",
+    "aurora-touchid-boot.service",
+    "aurora-kbd-light.service",
+    "power-profiles-daemon.service"
+  ],
+  "linux_prs": [
+    {
+      "number": 9064,
+      "repo": "aurora-silicon/linux",
+      "branch": "pr/mm-user4k-inline-owner-free",
+      "base": "main",
+      "head_sha": "bc93c04c3bb60a1a31185d98f782fa8cba309aa8",
+      "title": "mm/user-subpage: drop non-final anon_vma refs inline and reclaim empty subpage PMD PTEs",
+      "tier": "default",
+      "status": "MERGEABLE",
+      "summary": "Cuts user4k fork/exec/exit and FEX 4K-emulated memory teardown overhead on all Apple Silicon 16K kernels"
+    },
+    {
+      "number": 9045,
+      "repo": "aurora-silicon/linux",
+      "branch": "pr/brcmfmac-ps-nap-tiers",
+      "base": "main",
+      "head_sha": "9b96d4a961668fa0fc008720d52ecbf89b52bb63",
+      "title": "wifi: brcmfmac: raise ps_nap TX fast-wake burst threshold to 5 frames",
+      "tier": "default",
+      "status": "MERGEABLE",
+      "summary": "Improves idle Wi-Fi battery draw on BCM4387 (J316c) by avoiding premature ps_nap fast-wake on tiny bursts"
+    },
+    {
+      "number": 9014,
+      "repo": "aurora-silicon/linux",
+      "branch": "pr/t6041-smc-hwmon-pmgr",
+      "base": "main",
+      "head_sha": "9c82a98356c92cc870e888361a4eec12f03ee8b7",
+      "title": "hwmon: macsmc: cache electrical/fan/guard reads, gate thermal set_trips, and add T6041 SPMI auto-pm guard",
+      "tier": "default",
+      "status": "MERGEABLE",
+      "summary": "Reduces SMC RTKit polling churn on macsmc hwmon/fan/guard reads (T6041 SPMI auto-pm guard is compat-gated and inert on T6001)"
+    },
+    {
+      "number": 8721,
+      "repo": "aurora-silicon/linux",
+      "branch": "fix/thunderbolt-untrusted-router-safety",
+      "base": "main",
+      "head_sha": "c2cf6f23799280b34a2fe842ade873a59a2aabe6",
+      "title": "thunderbolt: bound XDomain property DAG amplification and harden tbnet RX/TX",
+      "tier": "default",
+      "status": "MERGEABLE",
+      "summary": "Hardens Thunderbolt 4 / USB4 XDomain parsing and tbnet on all 3 J316c USB4 ports"
+    },
+    {
+      "number": 7641,
+      "repo": "aurora-silicon/linux",
+      "branch": "bat15/cpufreq-defer-unpark-verify-cancel",
+      "base": "main",
+      "head_sha": "d7b1b9e754644b01aaf7b1c42e59e5dbb3754f36",
+      "title": "cpufreq: apple-soc: defer cluster unpark past IRQ-only idle wakes and cancel verify_timer",
+      "tier": "default",
+      "status": "MERGEABLE",
+      "summary": "Reduces unnecessary P-cluster unparks and timer wakes on idle/light Apple Silicon workloads"
+    },
+    {
+      "number": 7636,
+      "repo": "aurora-silicon/linux",
+      "branch": "bat15/dcp-iomfb-rx-early-ring",
+      "base": "main",
+      "head_sha": "02388ccbd0017381a86bc1140969bca691678511",
+      "title": "drm/apple: batch IOMFB RTKit messages via recv_message_early ring",
+      "tier": "default",
+      "status": "MERGEABLE",
+      "summary": "Batches DCP IOMFB RTKit messages in shared dcp-rtkit path (applies to J316c 120Hz ProMotion + external DP/HDMI)"
+    },
+    {
+      "number": 7347,
+      "repo": "aurora-silicon/linux",
+      "branch": "fix/bat1-bcm4377-s2idle-quiesce",
+      "base": "main",
+      "head_sha": "01ed8b65ea0d9f74db51f2d3843a8629b5126c88",
+      "title": "Bluetooth: hci_bcm4377: quiesce to D3hot in s2idle without wake sources",
+      "tier": "default",
+      "status": "MERGEABLE",
+      "summary": "Quiesces Bluetooth to D3hot during s2idle without wake sources (rebased cleanly onto upstream/main with open-ring D3hot guard)"
+    },
+    {
+      "number": 8702,
+      "repo": "aurora-silicon/linux",
+      "branch": "pr/drm-aurora-isolation-va-bounds",
+      "base": "main",
+      "head_sha": "60796a8d23dbabb076e46a23291054c592d9a78b",
+      "title": "drm/aurora: gate shmem dumb_create and validate user GPU VA bounds",
+      "tier": "rebase-needed",
+      "status": "CONFLICTING",
+      "summary": "Hardens drm/asahi gem.rs HAS_DUMB_BUFFERS + drm/aurora VA bounds; flagged conflicting upstream and needs rebase check"
+    },
+    {
+      "number": 8720,
+      "repo": "aurora-silicon/linux",
+      "branch": "fix/aurora-uat-vm-teardown-uaf",
+      "base": "main",
+      "head_sha": "6e93a61de930cc13a1b49852141edac292b47e50",
+      "title": "drm/aurora: clear borrowed UAT links on drop and downgrade cached VM pools",
+      "tier": "exp-272",
+      "status": "MERGEABLE",
+      "summary": "Fixes drm_aurora UAT VM teardown UAF (only active when running experimental 27.2 stub + drm_aurora.g13_g14_support=1)"
+    },
+    {
+      "number": 8747,
+      "repo": "aurora-silicon/linux",
+      "branch": "perf/drm-aurora-ts-end-copies",
+      "base": "main",
+      "head_sha": "3f8b31ccb9e1e8338d0ccef26466b7fdd68d2912",
+      "title": "drm/aurora: support multiple end-timestamp copies per packet",
+      "tier": "exp-272",
+      "status": "MERGEABLE",
+      "summary": "drm_aurora v2 multi end-timestamp copy support (experimental 27.2 stub only)"
+    },
+    {
+      "number": 8751,
+      "repo": "aurora-silicon/linux",
+      "branch": "perf/drm-aurora-ue5-highrate",
+      "base": "main",
+      "head_sha": "bf69d7673ebdf540f25440b83d56d5fbe4c1ade7",
+      "title": "drm/aurora: skip unused timeline inner_chain on non-HAL300 queues",
+      "tier": "exp-272",
+      "status": "MERGEABLE",
+      "summary": "Reduces per-submission timeline overhead in drm_aurora (experimental 27.2 stub only)"
+    },
+    {
+      "number": 9063,
+      "repo": "aurora-silicon/linux",
+      "branch": "pr/drm-aurora-meta-clear-stampslot",
+      "base": "main",
+      "head_sha": "05a8d9a4db4227eb743ea9a297f39d8c0ffe2c71",
+      "title": "drm/aurora: narrow per-render metadata WC clear and coalesce StampSlot locks",
+      "tier": "exp-272",
+      "status": "MERGEABLE",
+      "summary": "Reduces drm_aurora per-render metadata clear and StampSlot lock contention (experimental 27.2 stub only)"
+    }
+  ],
+  "mesa_prs": [
+    {
+      "number": 5020,
+      "repo": "aurora-silicon/mesa",
+      "branch": "perf/hk-draw-desc-hotpath",
+      "base": "aurora-wip",
+      "head_sha": "86daf5cacb622796e65e8d2d4475398a706781c8",
+      "title": "hk: optimize pass-merge buffer read scan, image accumulators, and pool reset",
+      "tier": "rebase-needed",
+      "status": "MERGEABLE",
+      "summary": "Shared Borealis hk Vulkan CPU optimization (opt-in pending updated head; clean upstream/aurora-wip already includes #5021 + #5025)"
+    },
+    {
+      "number": 4854,
+      "repo": "aurora-silicon/mesa",
+      "branch": "perf/hk-end-timestamp-copies",
+      "base": "aurora-wip",
+      "head_sha": "b430bb4b4be95e9423da82b71fe814d56aaff049",
+      "title": "aurora/lib: wire DRM_AURORA_FEAT_END_TIMESTAMP_COPIES for end-timestamp copies",
+      "tier": "exp-272",
+      "status": "CONFLICTING",
+      "summary": "Draft/conflicting Mesa counterpart to Linux #8747 for drm_aurora v2 backend only (conflicts in test-aurora-submit.c)"
+    }
+  ],
+  "excluded_prs": [
+    { "number": 9062, "repo": "aurora-silicon/linux", "reason": "G17P / split-DM drm_aurora only" },
+    { "number": 9061, "repo": "aurora-silicon/linux", "reason": "G17P / SKSM 26B123 FeedDetector only" },
+    { "number": 9060, "repo": "aurora-silicon/linux", "reason": "G17P single-pair render slots only" },
+    { "number": 9059, "repo": "aurora-silicon/linux", "reason": "M4+ aop_spkr speaker path only; J316c uses macaudio I2S/MCA" },
+    { "number": 9023, "repo": "aurora-silicon/linux", "reason": "Draft, T6041 (M4 Max) MCC DCS power gating only" },
+    { "number": 9021, "repo": "aurora-silicon/linux", "reason": "Draft, T6041 (M4 Max) GFX TVM blocks only" },
+    { "number": 9015, "repo": "aurora-silicon/linux", "reason": "M4+ cpuidle state 1 residency only" },
+    { "number": 8883, "repo": "aurora-silicon/linux", "reason": "Draft/conflicting, iomfb_v27 (firmware 27.2 / M4+) only" },
+    { "number": 8791, "repo": "aurora-silicon/linux", "reason": "Conflicting, SKSM 26B123 drm_aurora watchdog only" },
+    { "number": 8689, "repo": "aurora-silicon/linux", "reason": "Draft, T6040/T6041 eUSB2 PHY only" },
+    { "number": 8645, "repo": "aurora-silicon/linux", "reason": "T6041 (M4 Max) deep sleep enablement only" },
+    { "number": 7645, "repo": "aurora-silicon/linux", "reason": "T6041 CLPC DCS/SOC ladder only" },
+    { "number": 7637, "repo": "aurora-silicon/linux", "reason": "DCP firmware v27 FB_DAMAGE_CLIPS BLM skip only (J316c uses fw 13.5)" },
+    { "number": 7634, "repo": "aurora-silicon/linux", "reason": "Conflicting, T6041 NVMe axi2af-ans gating only" },
+    { "number": 7633, "repo": "aurora-silicon/linux", "reason": "DT opt-in only on 8 t6041-j616c.dts PMGR domains; no-op on T6001" },
+    { "number": 7632, "repo": "aurora-silicon/linux", "reason": "T6041 PCIe AXI2AF idle fabric gating only" },
+    { "number": 7631, "repo": "aurora-silicon/linux", "reason": "t6041-j614c-j616c SN012776 shutdown-dance DT only" },
+    { "number": 7628, "repo": "aurora-silicon/linux", "reason": "T6041 DP2HDMI rail split only" },
+    { "number": 7539, "repo": "aurora-silicon/linux", "reason": "DCP firmware v27 mini-LED BLM settle decouple only" },
+    { "number": 7536, "repo": "aurora-silicon/linux", "reason": "DCP firmware v27 PRC calibration S2R resume only" },
+    { "number": 7535, "repo": "aurora-silicon/linux", "reason": "SKSM 26B123 drm_aurora CLPC continuous effort only" },
+    { "number": 7470, "repo": "aurora-silicon/linux", "reason": "SKSM 26B123 / G17P drm_aurora FeedDetector only" },
+    { "number": 7469, "repo": "aurora-silicon/linux", "reason": "SKSM 26B123 drm_aurora opp01 CLPC tiers only" },
+    { "number": 7426, "repo": "aurora-silicon/linux", "reason": "t6041-j616c DT linear overlay only" },
+    { "number": 7409, "repo": "aurora-silicon/linux", "reason": "T6041 DCP firmware v27 idle cache only" },
+    { "number": 7363, "repo": "aurora-silicon/linux", "reason": "G17P / drm_aurora FeedDetector cluster floor only" },
+    { "number": 7362, "repo": "aurora-silicon/linux", "reason": "SKSM 26B123 drm_aurora CLPC split effort hold only" },
+    { "number": 7242, "repo": "aurora-silicon/linux", "reason": "M6 / T8152 ATC DisplayPort driver only" },
+    { "number": 7197, "repo": "aurora-silicon/linux", "reason": "Touch Bar (appletbdrm, J293) only; J316c has physical function keys" },
+    { "number": 7196, "repo": "aurora-silicon/linux", "reason": "Touch Bar (appletb-kbd, J293) only; J316c has physical function keys" },
+    { "number": 7177, "repo": "aurora-silicon/linux", "reason": "SKSM 26B123 drm_aurora render ChannelError only" },
+    { "number": 6841, "repo": "aurora-silicon/linux", "reason": "T6041 32-core M4 Max dual render pairs only" },
+    { "number": 5022, "repo": "aurora-silicon/mesa", "reason": "G17P / M4 & M5 AGX3 fs2cs optimization only; does not apply to G13C" }
+  ]
+}

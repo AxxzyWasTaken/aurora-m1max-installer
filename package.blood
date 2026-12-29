@@ -1,0 +1,5 @@
+Package {
+    name: "m1max_installer"
+    version: "0.1.0"
+    entry: "m1max_installer.main"
+}

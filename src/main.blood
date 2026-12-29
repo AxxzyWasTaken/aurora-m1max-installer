@@ -1,0 +1,304 @@
+namespace m1max_installer
+
+const DEFAULT_MANIFEST_PATH: str = "./manifest.json"
+
+const USAGE: str = """
+m1max-installer - M1 Max 16-inch (J316c / T6001) Aurora Overlay & Installer Builder
+
+USAGE:
+  m1max-installer <COMMAND> [OPTIONS]
+
+COMMANDS:
+  plan             Print curated M1 Max hardware profile, PR stacks, bootargs & checks
+  verify-stack     Run read-only git merge-tree checks on the curated Linux & Mesa PR stacks
+  build-overlay    Build a self-contained J316c kernel + Mesa + postinstall tar.zst bundle
+  build-installer  Build a full J316c bootstrap + overlay release bundle
+
+OPTIONS:
+  --manifest PATH             Path to manifest.json (default: ./manifest.json)
+  --linux-repo PATH           Linux git repo path (default: ./linux)
+  --mesa-repo PATH            Mesa git repo path (default: ./mesa)
+  --output-dir PATH           Bundle output directory (default: ./dist)
+  --mesa-cross-file PATH      Optional Meson --cross-file for arm64 Mesa cross-builds on x86_64 hosts
+  --tag NAME                  Bundle version tag (default: j316c-overlay)
+  --jobs N                    Parallel make/ninja jobs (default: 8)
+  --dry-run                   Print exact build steps without modifying worktrees or compiling
+  --include-rebase            Include M1 Max PRs flagged rebase-needed (e.g., #8702, mesa#5020)
+  --include-exp272            Include experimental 27.2-stub drm_aurora PRs + drm_aurora.g13_g14_support=1
+  --enable-hdr                Add appledrm.panel_hdr=1 opt-in to recommended bootargs
+  --xdr-1000nit               Patch panel apple,max-brightness from 500 to 1000 nits in overlay DTB
+  --deep-sleep MODE           Sleep mode bootargs: s2idle (default), deep-dryrun, or deep-commit
+  --json                      Emit machine-readable JSON output for plan / verify-stack
+  -h, --help                  Show this help message
+
+"""
+
+@derive(Eq, Show)
+pub struct CliOptions {
+    pub command: str = "plan"
+    pub manifest_path: str = DEFAULT_MANIFEST_PATH
+    pub paths: BuilderPaths = BuilderPaths {}
+    pub profile: BuildProfile = BuildProfile {}
+    pub json_output: bool = false
+    pub show_help: bool = false
+}
+
+@derive(Eq, Show)
+pub struct CliError {
+    pub code: u8
+    pub message: str
+}
+
+priv fn matches_flag(arg: str, flag: str) -> bool {
+    arg == flag || arg.starts_with("$flag=")
+}
+
+priv fn read_flag_value(args: [str], mut i: u64, flag: str) -> str fails { CliError } {
+    let cur = args[i]
+    let prefix = "$flag="
+    if cur.starts_with(prefix) {
+        let v: view str = cur[prefix.len()..]
+        return v.to_owned()
+    }
+    if i + 1 >= args.len() {
+        fail CliError { code: 2, message: "missing value for $flag" }
+    }
+    i += 1
+    args[i].clone()
+}
+
+pub fn parse_cli(args: [str]) -> CliOptions fails { CliError } {
+    let opts = CliOptions {}
+    let saw_cmd = false
+
+    loop (i: u64 = 0) {
+        if i >= args.len() { break }
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            opts.show_help = true
+        } else if a == "--dry-run" {
+            opts.paths.dry_run = true
+        } else if a == "--include-rebase" {
+            opts.profile.include_rebase = true
+        } else if a == "--include-exp272" {
+            opts.profile.include_exp272 = true
+        } else if a == "--enable-hdr" {
+            opts.profile.enable_hdr = true
+        } else if a == "--xdr-1000nit" {
+            opts.profile.xdr_1000nit = true
+        } else if a == "--json" {
+            opts.json_output = true
+        } else if matches_flag(a, "--manifest") {
+            opts.manifest_path = read_flag_value(args, mut i, "--manifest")?
+        } else if matches_flag(a, "--linux-repo") {
+            opts.paths.linux_repo = read_flag_value(args, mut i, "--linux-repo")?
+        } else if matches_flag(a, "--mesa-repo") {
+            opts.paths.mesa_repo = read_flag_value(args, mut i, "--mesa-repo")?
+        } else if matches_flag(a, "--output-dir") {
+            opts.paths.output_dir = read_flag_value(args, mut i, "--output-dir")?
+        } else if matches_flag(a, "--mesa-cross-file") {
+            opts.paths.mesa_cross_file = read_flag_value(args, mut i, "--mesa-cross-file")?
+        } else if matches_flag(a, "--tag") {
+            opts.paths.tag = read_flag_value(args, mut i, "--tag")?
+        } else if matches_flag(a, "--jobs") {
+            let raw = read_flag_value(args, mut i, "--jobs")?
+            let n = std.num.parse_u64(raw) catch {
+                std.Malformed { .. } => fail CliError { code: 2, message: "invalid --jobs value '$raw'" }
+                std.Overflow { .. } => fail CliError { code: 2, message: "overflow in --jobs '$raw'" }
+            }
+            if n == 0 || n > 16 {
+                fail CliError { code: 2, message: "--jobs must be in 1..=16 (got $n)" }
+            }
+            opts.paths.jobs = n
+        } else if matches_flag(a, "--deep-sleep") {
+            let mode = read_flag_value(args, mut i, "--deep-sleep")?
+            if mode != "s2idle" && mode != "deep-dryrun" && mode != "deep-commit" {
+                fail CliError { code: 2, message: "invalid --deep-sleep '$mode' (expected s2idle|deep-dryrun|deep-commit)" }
+            }
+            opts.profile.deep_sleep_mode = mode
+        } else if !a.starts_with("-") && !saw_cmd {
+            if a != "plan" && a != "verify-stack" && a != "build-overlay" && a != "build-installer" {
+                fail CliError { code: 2, message: "unknown command '$a' (try --help)" }
+            }
+            opts.command = a.clone()
+            saw_cmd = true
+        } else {
+            fail CliError { code: 2, message: "unexpected argument '$a' (try --help)" }
+        }
+        continue(i + 1)
+    }
+
+    opts
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PlanSummary {
+    pub board: BoardSpec
+    pub linux_base: str
+    pub mesa_base: str
+    pub selected_linux_prs: Vec<PrEntry>
+    pub selected_mesa_prs: Vec<PrEntry>
+    pub bootargs: Vec<str>
+    pub xdr_1000nit_patch: bool
+    pub steps: Vec<BuildStep>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FullVerifySummary {
+    pub linux: RepoVerifyReport
+    pub mesa: RepoVerifyReport
+    pub ok: bool
+}
+
+priv fn render_plan_text(m: InstallerManifest, opts: CliOptions) -> str {
+    let linux_sel = select_prs(m.linux_prs, opts.profile)
+    let mesa_sel = select_prs(m.mesa_prs, opts.profile)
+    let bootargs = compose_bootargs(m.bootargs, opts.profile)
+    let steps = generate_build_plan(m, opts.profile, opts.paths, "overlay")
+
+    let out = "=== M1 Max 16-inch (J316c / T6001) Aurora Custom Installer Plan ===\n"
+    out.push("Board:        ${m.board.model_name} (${m.board.board_id} / ${m.board.soc} / ${m.board.gpu})\n")
+    out.push("DTB target:   ${m.board.dtb_target}\n")
+    out.push("Stub macOS:   ${m.board.stub_macos} (${m.board.stub_build}, min macOS ${m.board.min_macos})\n")
+    out.push("Wi-Fi/BT:     ${m.board.wifi_board_type} | Speaker AID: ${m.board.speaker_aid} | ALS: ${m.board.als_iio_name}\n")
+    out.push("Touch ID cal: ${m.board.mesacal_firmware}\n")
+    out.push("Sleep mode:   ${opts.profile.deep_sleep_mode} (stock T6001 is s2idle; deep S2R is marked .untested=true)\n")
+    out.push("XDR 1000-nit: ${if opts.profile.xdr_1000nit { "enabled (DTB override 500 -> 1000 nits)" } else { "stock 500 nits SDR" }}\n")
+    out.push("Bootargs:     ${std.text.join(bootargs, " ")}\n\n")
+
+    out.push("Linux stack (${m.linux_base_ref} @ ${m.linux_base_sha}, ${linux_sel.len()} selected / ${m.linux_prs.len()} tracked):\n")
+    for pr in linux_sel {
+        out.push("  - #${pr.number} [${pr.tier}] ${pr.branch} (${pr.head_sha[0..12]}) - ${pr.title}\n")
+    }
+
+    out.push("\nMesa stack (${m.mesa_base_ref} @ ${m.mesa_base_sha}, ${mesa_sel.len()} selected / ${m.mesa_prs.len()} tracked):\n")
+    for pr in mesa_sel {
+        out.push("  - #${pr.number} [${pr.tier}] ${pr.branch} (${pr.head_sha[0..12]}) - ${pr.title}\n")
+    }
+
+    out.push("\nExcluded M4/M5/M6/TouchBar PRs guarded: ${m.excluded_prs.len()}\n")
+    out.push("\nBuild pipeline (${steps.len()} steps):\n")
+    for s in steps {
+        out.push("  [${s.stage}] ${s.description}\n")
+    }
+    out
+}
+
+priv fn render_verify_text(rep: FullVerifySummary) -> str {
+    let out = "=== M1 Max (J316c) Git Merge-Tree Stack Verification ===\n"
+    out.push("Linux (${rep.linux.base_ref} @ ${rep.linux.base_sha[0..12]}): ${if rep.linux.all_selected_clean { "PASS" } else { "FAIL" }}\n")
+    for e in rep.linux.entries {
+        let ind = if e.individual_ok { "CLEAN" } else { "CONFLICT" }
+        let cum = if e.cumulative_ok { "OK" } else { "CONFLICT" }
+        out.push("  #${e.number} [${e.tier}] ${e.branch} (commits=${e.commits}): indiv=$ind, stack=$cum — ${e.detail}\n")
+    }
+    out.push("\nMesa (${rep.mesa.base_ref} @ ${rep.mesa.base_sha[0..12]}): ${if rep.mesa.all_selected_clean { "PASS" } else { "FAIL" }}\n")
+    for e in rep.mesa.entries {
+        let ind = if e.individual_ok { "CLEAN" } else { "CONFLICT" }
+        let cum = if e.cumulative_ok { "OK" } else { "CONFLICT" }
+        out.push("  #${e.number} [${e.tier}] ${e.branch} (commits=${e.commits}): indiv=$ind, stack=$cum — ${e.detail}\n")
+    }
+    out.push("\nOverall selected stack status: ${if rep.ok { "CLEAN" } else { "NEEDS ATTENTION" }}\n")
+    out
+}
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("warn: failed to write to stdout")
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let opts = parse_cli(args) catch {
+            CliError { code, message } => {
+                std.sys.Stdio.eprintln("error: $message")
+                return code
+            }
+        }
+        if opts.show_help {
+            write_stdout(USAGE)
+            return 0
+        }
+
+        let m = load_manifest(opts.manifest_path) catch {
+            ManifestError { message } => {
+                std.sys.Stdio.eprintln("manifest error: $message")
+                return 1
+            }
+        }
+
+        if opts.command == "plan" {
+            if opts.json_output {
+                let summary = PlanSummary {
+                    board: m.board.clone(),
+                    linux_base: "${m.linux_base_ref}@${m.linux_base_sha}",
+                    mesa_base: "${m.mesa_base_ref}@${m.mesa_base_sha}",
+                    selected_linux_prs: select_prs(m.linux_prs, opts.profile),
+                    selected_mesa_prs: select_prs(m.mesa_prs, opts.profile),
+                    bootargs: compose_bootargs(m.bootargs, opts.profile),
+                    xdr_1000nit_patch: opts.profile.xdr_1000nit,
+                    steps: generate_build_plan(m, opts.profile, opts.paths, "overlay")
+                }
+                let raw = std.json.encode(summary)
+                let pretty = std.json.format_pretty(raw) catch {
+                    std.json.Bad { .. } => raw
+                }
+                write_stdout("$pretty\n")
+            } else {
+                write_stdout(render_plan_text(m, opts))
+            }
+            return 0
+        }
+
+        if opts.command == "verify-stack" {
+            let linux_rep = verify_repo_stack(
+                "aurora-silicon/linux",
+                opts.paths.linux_repo,
+                m.linux_base_ref,
+                m.linux_prs,
+                opts.profile
+            ) catch {
+                VerifyError { message } => {
+                    std.sys.Stdio.eprintln("verify error: $message")
+                    return 1
+                }
+            }
+            let mesa_rep = verify_repo_stack(
+                "aurora-silicon/mesa",
+                opts.paths.mesa_repo,
+                m.mesa_base_ref,
+                m.mesa_prs,
+                opts.profile
+            ) catch {
+                VerifyError { message } => {
+                    std.sys.Stdio.eprintln("verify error: $message")
+                    return 1
+                }
+            }
+            let ok = linux_rep.all_selected_clean && mesa_rep.all_selected_clean
+            let full = FullVerifySummary { linux: linux_rep, mesa: mesa_rep, ok: ok }
+            if opts.json_output {
+                let raw = std.json.encode(full)
+                let pretty = std.json.format_pretty(raw) catch {
+                    std.json.Bad { .. } => raw
+                }
+                write_stdout("$pretty\n")
+            } else {
+                write_stdout(render_verify_text(full))
+            }
+            return if ok { 0 } else { 1 }
+        }
+
+        let mode = if opts.command == "build-installer" { "installer" } else { "overlay" }
+        let steps = generate_build_plan(m, opts.profile, opts.paths, mode)
+        execute_plan(steps, opts.paths.dry_run) catch {
+            ExecError { stage, code, stderr } => {
+                std.sys.Stdio.eprintln("build failed in stage '$stage' (exit $code): $stderr")
+                return code
+            }
+        }
+        0
+    }
+}

@@ -1,0 +1,224 @@
+namespace m1max_installer
+
+/// Target machine hardware identity and firmware baseline for M1 Max 16" (J316c).
+@derive(Eq, Show, std.Json)
+pub struct BoardSpec {
+    pub board_id: str
+    pub soc: str
+    pub gpu: str
+    pub model_name: str
+    pub compatible: str
+    pub dtb_target: str
+    pub stub_macos: str
+    pub stub_build: str
+    pub min_macos: str
+    pub wifi_board_type: str
+    pub speaker_aid: u64
+    pub als_iio_name: str
+    pub mesacal_firmware: str
+}
+
+/// Curated pull request entry for Linux or Mesa overlay builds.
+@derive(Eq, Show, std.Json)
+pub struct PrEntry {
+    pub number: u64
+    pub repo: str
+    pub branch: str
+    pub base: str
+    pub head_sha: str
+    pub title: str
+    pub tier: str
+    pub status: str
+    pub summary: str
+}
+
+/// Excluded pull request entry kept for auditability and safety validation.
+@derive(Eq, Show, std.Json)
+pub struct ExcludedPr {
+    pub number: u64
+    pub repo: str
+    pub reason: str
+}
+
+/// Curated kernel bootargs split into safe defaults and explicit opt-in flags.
+@derive(Eq, Show, std.Json)
+pub struct BootArgsSpec {
+    pub default_args: Vec<str>
+    pub hdr_opt_in: Vec<str>
+    pub untested_deep_sleep_dryrun: Vec<str>
+    pub untested_deep_sleep_commit: Vec<str>
+    pub exp272_drm_aurora: Vec<str>
+}
+
+/// Top-level manifest schema (`manifest.json`).
+@derive(Eq, Show, std.Json)
+pub struct InstallerManifest {
+    pub schema_version: u64
+    pub generated_date: str
+    pub board: BoardSpec
+    pub linux_base_ref: str
+    pub linux_base_sha: str
+    pub mesa_base_ref: str
+    pub mesa_base_sha: str
+    pub bootargs: BootArgsSpec
+    pub required_firmware: Vec<str>
+    pub required_packages: Vec<str>
+    pub required_units: Vec<str>
+    pub linux_prs: Vec<PrEntry>
+    pub mesa_prs: Vec<PrEntry>
+    pub excluded_prs: Vec<ExcludedPr>
+}
+
+@derive(Eq, Show)
+pub struct ManifestError {
+    pub message: str
+}
+
+/// Selection flags controlling which PR tiers and bootargs are active.
+@derive(Eq, Show)
+pub struct BuildProfile {
+    pub include_rebase: bool = false
+    pub include_exp272: bool = false
+    pub enable_hdr: bool = false
+    pub xdr_1000nit: bool = false
+    pub deep_sleep_mode: str = "s2idle"
+}
+
+/// Loads and validates `manifest.json` from `path`.
+pub fn load_manifest(path: str) -> InstallerManifest needs { std.sys.Fs } fails { ManifestError } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail ManifestError { message: "failed to read manifest at $path" }
+        std.Malformed { .. } => fail ManifestError { message: "manifest at $path is not valid UTF-8" }
+    }
+    let m = std.json.decode<InstallerManifest>(raw) catch {
+        std.json.Bad { .. } => fail ManifestError { message: "invalid JSON schema in $path" }
+    }
+    validate_manifest(m)?
+    m
+}
+
+/// Validates board identity, PR tier invariants, and M4/M5/M6 exclusion guards.
+pub fn validate_manifest(m: InstallerManifest) fails { ManifestError } {
+    if m.schema_version != 1 {
+        fail ManifestError { message: "unsupported manifest schema_version ${m.schema_version} (expected 1)" }
+    }
+    if m.board.board_id != "j316c" || m.board.soc != "t6001" {
+        fail ManifestError {
+            message: "manifest board mismatch: got ${m.board.board_id}/${m.board.soc}, expected j316c/t6001"
+        }
+    }
+    if m.board.dtb_target != "apple/t6001-j316c.dtb" {
+        fail ManifestError {
+            message: "unexpected dtb_target '${m.board.dtb_target}' (expected apple/t6001-j316c.dtb)"
+        }
+    }
+    validate_pr_list(m.linux_prs, "aurora-silicon/linux")?
+    validate_pr_list(m.mesa_prs, "aurora-silicon/mesa")?
+    ensure_no_excluded_leak(m)?
+}
+
+priv fn is_valid_tier(tier: str) -> bool {
+    tier == "default" || tier == "rebase-needed" || tier == "exp-272"
+}
+
+priv fn is_forbidden_m4_title(title: str) -> bool {
+    title.contains("T6041") && !title.contains("hwmon: macsmc:")
+        || title.contains("t6041-j616c")
+        || title.contains("t6041-j614c")
+        || title.contains("t6040-usb2")
+        || title.contains("t8152_atc")
+        || title.contains("G17P")
+        || title.contains("SKSM 26B123")
+        || title.contains("iomfb_v27")
+        || title.contains("v27:")
+        || title.contains("aop_spkr")
+        || title.contains("appletb")
+}
+
+priv fn validate_pr_list(prs: [PrEntry], expected_repo: str) fails { ManifestError } {
+    let seen = Set.new<u64>()
+    for pr in prs {
+        if pr.repo != expected_repo {
+            fail ManifestError { message: "PR #${pr.number} has repo '${pr.repo}', expected '$expected_repo'" }
+        }
+        if !is_valid_tier(pr.tier) {
+            fail ManifestError { message: "PR #${pr.number} has unknown tier '${pr.tier}'" }
+        }
+        if pr.head_sha.len() < 12 {
+            fail ManifestError { message: "PR #${pr.number} head_sha '${pr.head_sha}' is too short" }
+        }
+        if !seen.insert(pr.number) {
+            fail ManifestError { message: "duplicate PR #${pr.number} in $expected_repo" }
+        }
+        if pr.tier == "default" && is_forbidden_m4_title(pr.title) {
+            fail ManifestError {
+                message: "PR #${pr.number} ('${pr.title}') looks M4/M5/M6/TouchBar-only and must not be in default tier"
+            }
+        }
+    }
+}
+
+priv fn ensure_no_excluded_leak(m: InstallerManifest) fails { ManifestError } {
+    let excluded_linux = Set.new<u64>()
+    let excluded_mesa = Set.new<u64>()
+    for ex in m.excluded_prs {
+        if ex.repo == "aurora-silicon/linux" {
+            let _ = excluded_linux.insert(ex.number)
+        } else if ex.repo == "aurora-silicon/mesa" {
+            let _ = excluded_mesa.insert(ex.number)
+        }
+    }
+    for pr in m.linux_prs {
+        if excluded_linux.contains(pr.number) {
+            fail ManifestError { message: "Linux PR #${pr.number} is in both linux_prs and excluded_prs" }
+        }
+    }
+    for pr in m.mesa_prs {
+        if excluded_mesa.contains(pr.number) {
+            fail ManifestError { message: "Mesa PR #${pr.number} is in both mesa_prs and excluded_prs" }
+        }
+    }
+}
+
+/// Returns PRs from `prs` selected under `profile`.
+pub fn select_prs(prs: [PrEntry], profile: BuildProfile) -> Vec<PrEntry> {
+    let out: Vec<PrEntry> = []
+    for pr in prs {
+        if pr.tier == "default" {
+            out.push(pr.clone())
+        } else if pr.tier == "rebase-needed" && profile.include_rebase {
+            out.push(pr.clone())
+        } else if pr.tier == "exp-272" && profile.include_exp272 {
+            out.push(pr.clone())
+        }
+    }
+    out
+}
+
+/// Composes the recommended J316c kernel command-line tokens for `profile`.
+pub fn compose_bootargs(spec: BootArgsSpec, profile: BuildProfile) -> Vec<str> {
+    let out: Vec<str> = []
+    for tok in spec.default_args {
+        out.push(tok.clone())
+    }
+    if profile.enable_hdr {
+        for tok in spec.hdr_opt_in {
+            out.push(tok.clone())
+        }
+    }
+    if profile.deep_sleep_mode == "deep-dryrun" {
+        for tok in spec.untested_deep_sleep_dryrun {
+            out.push(tok.clone())
+        }
+    } else if profile.deep_sleep_mode == "deep-commit" {
+        for tok in spec.untested_deep_sleep_commit {
+            out.push(tok.clone())
+        }
+    }
+    if profile.include_exp272 {
+        for tok in spec.exp272_drm_aurora {
+            out.push(tok.clone())
+        }
+    }
+    out
+}

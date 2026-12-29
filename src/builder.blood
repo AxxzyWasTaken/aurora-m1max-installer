@@ -1,0 +1,176 @@
+namespace m1max_installer
+
+/// Paths and parameters for overlay/installer bundle generation.
+@derive(Eq, Show)
+pub struct BuilderPaths {
+    pub tool_root: str = "."
+    pub linux_repo: str = "./linux"
+    pub mesa_repo: str = "./mesa"
+    pub worktree_root: str = "./worktrees"
+    pub build_wrapper: str = ""
+    pub meson_helper: str = ""
+    pub linux_out_dir: str = "./.cache/linux-arm64"
+    pub mesa_out_dir: str = "./.cache/mesa-m1max-arm64"
+    pub output_dir: str = "./dist"
+    pub mesa_cross_file: str = ""
+    pub tag: str = "j316c-overlay"
+    pub jobs: u64 = 8
+    pub dry_run: bool = false
+}
+
+/// Ordered shell step emitted in dry-run plans or executed during build-overlay.
+@derive(Eq, Show, std.Json)
+pub struct BuildStep {
+    pub stage: str
+    pub description: str
+    pub command: str
+}
+
+/// Builds the deterministic step plan for `build-overlay` or `build-installer`.
+pub fn generate_build_plan(
+    m: InstallerManifest,
+    profile: BuildProfile,
+    paths: BuilderPaths,
+    mode: str
+) -> Vec<BuildStep> {
+    let steps: Vec<BuildStep> = []
+    let linux_sel = select_prs(m.linux_prs, profile)
+    let mesa_sel = select_prs(m.mesa_prs, profile)
+    let bootargs = compose_bootargs(m.bootargs, profile)
+
+    let linux_wt = "${paths.worktree_root}/m1max-linux-${paths.tag}"
+    let mesa_wt = "${paths.worktree_root}/m1max-mesa-${paths.tag}"
+    let bundle_dir = "${paths.output_dir}/${paths.tag}"
+    let wrap = if !paths.build_wrapper.is_empty() { "'${paths.build_wrapper}' " } else { "" }
+
+    steps.push(BuildStep {
+        stage: "preflight",
+        description: "Verify J316c manifest, tool paths, and persistent ccache build dirs",
+        command: "mkdir -p '${paths.worktree_root}' '${paths.linux_out_dir}' '${paths.mesa_out_dir}' '$bundle_dir'"
+    })
+
+    // 1. Linux worktree + curated M1 Max PR cherry-pick stack
+    let linux_pick = ""
+    for pr in linux_sel {
+        linux_pick.push(" && git -C '$linux_wt' merge --no-edit ${pr.head_sha}")
+    }
+    let dtb_patch = if profile.xdr_1000nit {
+        " && sed -i 's/apple,max-brightness = <500>;/apple,max-brightness = <1000>;/' '$linux_wt/arch/arm64/boot/dts/apple/t600x-j314-j316-aurora.dtsi'"
+    } else {
+        ""
+    }
+    steps.push(BuildStep {
+        stage: "linux-tree",
+        description: "Create temporary Linux worktree at ${m.linux_base_ref} and apply ${linux_sel.len()} M1 Max PR(s)",
+        command: "git -C '${paths.linux_repo}' worktree add --detach '$linux_wt' '${m.linux_base_ref}'$linux_pick$dtb_patch"
+    })
+
+    // 2. Incremental arm64 kernel build with persistent ccache O= dir
+    let kbuild_cmd = "flock '${paths.linux_out_dir}.lock' ${wrap}make -C '$linux_wt' O='${paths.linux_out_dir}' ARCH=arm64 LLVM=1 CC='ccache clang' Image.gz modules ${m.board.dtb_target} -j${paths.jobs}"
+    steps.push(BuildStep {
+        stage: "linux-build",
+        description: "Build arm64 Image.gz, modules, and ${m.board.dtb_target} using persistent ccache",
+        command: kbuild_cmd
+    })
+
+    // 3. Stage kernel artifacts & remove temporary Linux worktree cleanly
+    let kstage_cmd = "mkdir -p '$bundle_dir/kernel/modroot' && cp -a '${paths.linux_out_dir}/arch/arm64/boot/Image.gz' '${paths.linux_out_dir}/arch/arm64/boot/dts/${m.board.dtb_target}' '${paths.linux_out_dir}/include/config/kernel.release' '$bundle_dir/kernel/' && flock '${paths.linux_out_dir}.lock' ${wrap}make -C '$linux_wt' O='${paths.linux_out_dir}' ARCH=arm64 LLVM=1 INSTALL_MOD_PATH='$bundle_dir/kernel/modroot' INSTALL_MOD_STRIP=1 modules_install -j${paths.jobs} && git -C '${paths.linux_repo}' worktree remove '$linux_wt'"
+    steps.push(BuildStep {
+        stage: "linux-stage",
+        description: "Stage kernel Image.gz, t6001-j316c.dtb, stripped modules and remove temp worktree",
+        command: kstage_cmd
+    })
+
+    // 4. Mesa worktree + curated M1 Max PR merge stack
+    let mesa_pick = ""
+    for pr in mesa_sel {
+        mesa_pick.push(" && git -C '$mesa_wt' merge --no-edit ${pr.head_sha}")
+    }
+    steps.push(BuildStep {
+        stage: "mesa-tree",
+        description: "Create temporary Mesa worktree at ${m.mesa_base_ref} and apply ${mesa_sel.len()} M1 Max PR(s)",
+        command: "git -C '${paths.mesa_repo}' worktree add --detach '$mesa_wt' '${m.mesa_base_ref}'$mesa_pick"
+    })
+
+    // 5. Incremental arm64 Mesa build via meson + ninja
+    let cross_arg = if !paths.mesa_cross_file.is_empty() {
+        " --cross-file '${paths.mesa_cross_file}'"
+    } else {
+        ""
+    }
+    let meson_setup = if !paths.meson_helper.is_empty() {
+        "${wrap}'${paths.meson_helper}' '${paths.mesa_out_dir}' '$mesa_wt'$cross_arg"
+    } else {
+        "${wrap}meson setup '${paths.mesa_out_dir}' '$mesa_wt'$cross_arg"
+    }
+    let mbuild_cmd = "$meson_setup --reconfigure -Dgallium-drivers=aurora,zink -Dvulkan-drivers=aurora -Dbuildtype=release -Db_ndebug=true && ${wrap}ninja -C '${paths.mesa_out_dir}' -j${paths.jobs}"
+    steps.push(BuildStep {
+        stage: "mesa-build",
+        description: "Build arm64 Mesa (libvulkan_aurora.so + Gallium aurora/Zink) with meson + ninja",
+        command: mbuild_cmd
+    })
+
+    // 6. Stage Mesa libs (routing arm64 vs x86_64 by ELF machine) + cleanup worktree
+    let mstage_cmd = "arch=$$(readelf -h '${paths.mesa_out_dir}/src/aurora/vulkan/libvulkan_aurora.so' | awk '/Machine:/{$$1=\"\"; print $$0}') && if echo \"$$arch\" | grep -qi 'X86-64'; then mkdir -p '$bundle_dir/mesa/lib-x86_64' && cp -a '${paths.mesa_out_dir}/src/aurora/vulkan/libvulkan_aurora.so' '$bundle_dir/mesa/lib-x86_64/'; else mkdir -p '$bundle_dir/mesa/lib' && cp -a '${paths.mesa_out_dir}/src/aurora/vulkan/libvulkan_aurora.so' '$bundle_dir/mesa/lib/'; fi && git -C '${paths.mesa_repo}' worktree remove '$mesa_wt'"
+    steps.push(BuildStep {
+        stage: "mesa-stage",
+        description: "Stage Mesa Vulkan/Gallium artifacts and remove temp Mesa worktree",
+        command: mstage_cmd
+    })
+
+    // 7. Package self-contained bundle with scripts, rollback, quickstart, manifest, and bootargs
+    let joined_bootargs = std.text.join(bootargs, " ")
+    let pkg_cmd = "cp -a '${paths.tool_root}/manifest.json' '${paths.tool_root}/M1MAX-AUDIT.md' '${paths.tool_root}/FRIEND-QUICKSTART.md' '${paths.tool_root}/scripts/m1max-j316c-postinstall.sh' '${paths.tool_root}/scripts/m1max-j316c-bootstrap.sh' '${paths.tool_root}/scripts/rollback.sh' '$bundle_dir/' && printf '%s\\n' '$joined_bootargs' > '$bundle_dir/recommended-bootargs.txt' && tar -C '${paths.output_dir}' -cf - '${paths.tag}' | zstd -T0 -3 -o '${paths.output_dir}/m1max-j316c-${mode}-${paths.tag}.tar.zst'"
+    steps.push(BuildStep {
+        stage: "package",
+        description: "Package m1max-j316c-${mode}-${paths.tag}.tar.zst with post-install, rollback & quickstart",
+        command: pkg_cmd
+    })
+
+    steps
+}
+
+@derive(Eq, Show)
+pub struct ExecError {
+    pub stage: str
+    pub code: u8
+    pub stderr: str
+}
+
+/// Executes every step in `steps` unless `dry_run` is true.
+pub fn execute_plan(steps: [BuildStep], dry_run: bool) needs { std.sys.Process, std.sys.Stdio } fails { ExecError } {
+    for step in steps {
+        let header = "[${step.stage}] ${step.description}\n"
+        std.sys.Stdio.write_out(header) catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("warn: stdout write failed during ${step.stage}")
+        }
+        if dry_run {
+            let line = "  DRY-RUN: ${step.command}\n"
+            std.sys.Stdio.write_out(line) catch {
+                std.sys.IoError { .. } => std.sys.Stdio.eprintln("warn: stdout write failed during dry-run")
+            }
+            continue
+        }
+        let cmd = std.sys.command("bash")
+        cmd.args = ["-euo", "pipefail", "-c", step.command.clone()]
+        let out = std.sys.Process.run_status(cmd) catch {
+            std.sys.IoError { .. } => fail ExecError {
+                stage: step.stage.clone(),
+                code: 1,
+                stderr: "failed to spawn bash"
+            }
+        }
+        let code: u8 = match out.status {
+            .Code { code } => code
+            .Signal { .. } => 128
+            .Unknown => 255
+        }
+        if code != 0 {
+            fail ExecError {
+                stage: step.stage.clone(),
+                code: code,
+                stderr: out.stderr.trim()
+            }
+        }
+    }
+}

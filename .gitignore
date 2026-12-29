@@ -1,0 +1,17 @@
+# Compiled CLI binary and local build outputs
+/m1max-installer
+/dist/
+/worktrees/
+/.cache/
+/.blood/
+
+# Release archives (hosted on GitHub Releases, not committed to git)
+*.tar.zst
+*.tar.zst.sha256
+*.tar.gz
+*.tar.xz
+
+# Editor / OS clutter
+.DS_Store
+*~
+*.swp

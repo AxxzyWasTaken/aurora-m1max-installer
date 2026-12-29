@@ -1,0 +1,200 @@
+namespace m1max_installer
+
+priv fn sample_manifest() -> InstallerManifest {
+    InstallerManifest {
+        schema_version: 1,
+        generated_date: "2026-12-29",
+        board: BoardSpec {
+            board_id: "j316c",
+            soc: "t6001",
+            gpu: "g13c",
+            model_name: "MacBook Pro 16-inch (M1 Max, 2021)",
+            compatible: "apple,j316c",
+            dtb_target: "apple/t6001-j316c.dtb",
+            stub_macos: "13.5",
+            stub_build: "22G74",
+            min_macos: "12.0",
+            wifi_board_type: "apple,madagascar",
+            speaker_aid: 9,
+            als_iio_name: "aop-sensors-als",
+            mesacal_firmware: "apple/mesacal-j316c.bin"
+        },
+        linux_base_ref: "upstream/main",
+        linux_base_sha: "8d0c39ffc7e85",
+        mesa_base_ref: "upstream/aurora-wip",
+        mesa_base_sha: "fee39ac793a",
+        bootargs: BootArgsSpec {
+            default_args: ["user4k=on", "brcmfmac.roamoff=1", "zswap.enabled=1", "zswap.compressor=wkdm", "zswap.zpool=zsmalloc", "zswap.max_pool_percent=35"],
+            hdr_opt_in: ["appledrm.panel_hdr=1"],
+            untested_deep_sleep_dryrun: ["apple_sleep.deep=1"],
+            untested_deep_sleep_commit: ["apple_sleep.deep=1", "apple_sleep.untested_commit=1", "mem_sleep_default=deep"],
+            exp272_drm_aurora: ["drm_aurora.g13_g14_support=1"]
+        },
+        required_firmware: ["apple/aop-als-cal.bin", "apple/mesacal-j316c.bin"],
+        required_packages: ["aurora-audio", "aurora-sep", "aurora-touchid-rearm", "aurora-kbd-light"],
+        required_units: ["aurora-sep.service", "aurora-touchid-rearm.socket", "aurora-kbd-light.service"],
+        linux_prs: [
+            PrEntry {
+                number: 9064,
+                repo: "aurora-silicon/linux",
+                branch: "pr/mm-user4k-inline-owner-free",
+                base: "main",
+                head_sha: "bc93c04c3bb60a1a31185d98f782fa8cba309aa8",
+                title: "mm/user-subpage: drop non-final anon_vma refs inline and reclaim empty subpage PMD PTEs",
+                tier: "default",
+                status: "MERGEABLE",
+                summary: "user4k hot-path win"
+            },
+            PrEntry {
+                number: 7347,
+                repo: "aurora-silicon/linux",
+                branch: "fix/bat1-bcm4377-s2idle-quiesce",
+                base: "main",
+                head_sha: "01ed8b65ea0d9f74db51f2d3843a8629b5126c88",
+                title: "Bluetooth: hci_bcm4377: quiesce to D3hot in s2idle without wake sources",
+                tier: "default",
+                status: "MERGEABLE",
+                summary: "s2idle BT D3hot"
+            },
+            PrEntry {
+                number: 8702,
+                repo: "aurora-silicon/linux",
+                branch: "pr/drm-aurora-isolation-va-bounds",
+                base: "main",
+                head_sha: "60796a8d23dbabb076e46a23291054c592d9a78b",
+                title: "drm/aurora: gate shmem dumb_create and validate user GPU VA bounds",
+                tier: "rebase-needed",
+                status: "CONFLICTING",
+                summary: "drm/asahi + drm/aurora hardening"
+            },
+            PrEntry {
+                number: 8720,
+                repo: "aurora-silicon/linux",
+                branch: "fix/aurora-uat-vm-teardown-uaf",
+                base: "main",
+                head_sha: "6e93a61de930cc13a1b49852141edac292b47e50",
+                title: "drm/aurora: clear borrowed UAT links on drop and downgrade cached VM pools",
+                tier: "exp-272",
+                status: "MERGEABLE",
+                summary: "drm_aurora UAT teardown fix"
+            }
+        ],
+        mesa_prs: [
+            PrEntry {
+                number: 5020,
+                repo: "aurora-silicon/mesa",
+                branch: "perf/hk-draw-desc-hotpath",
+                base: "aurora-wip",
+                head_sha: "86daf5cacb622796e65e8d2d4475398a706781c8",
+                title: "hk: optimize pass-merge buffer read scan, image accumulators, and pool reset",
+                tier: "default",
+                status: "MERGEABLE",
+                summary: "shared hk Vulkan CPU optimization"
+            }
+        ],
+        excluded_prs: [
+            ExcludedPr { number: 8645, repo: "aurora-silicon/linux", reason: "T6041 M4 Max deep sleep only" },
+            ExcludedPr { number: 5022, repo: "aurora-silicon/mesa", reason: "G17P M4/M5 AGX3 only" }
+        ]
+    }
+}
+
+test "cli parses build-overlay with all opt-in flags" {
+    let opts = parse_cli([
+        "build-overlay",
+        "--dry-run",
+        "--enable-hdr",
+        "--xdr-1000nit",
+        "--include-rebase",
+        "--deep-sleep", "deep-dryrun",
+        "--jobs", "8",
+        "--tag", "rc1"
+    ]) catch {
+        CliError { .. } => {
+            assert(false)
+            CliOptions {}
+        }
+    }
+    assert(opts.command == "build-overlay")
+    assert(opts.paths.dry_run)
+    assert(opts.profile.enable_hdr)
+    assert(opts.profile.xdr_1000nit)
+    assert(opts.profile.include_rebase)
+    assert(opts.profile.deep_sleep_mode == "deep-dryrun")
+    assert(opts.paths.jobs == 8)
+    assert(opts.paths.tag == "rc1")
+}
+
+test "cli rejects invalid deep-sleep mode and jobs out of range" {
+    let bad_sleep = try parse_cli(["plan", "--deep-sleep", "hibernate"])
+    assert(bad_sleep.is_err())
+    let bad_jobs = try parse_cli(["plan", "--jobs", "32"])
+    assert(bad_jobs.is_err())
+}
+
+test "manifest validation accepts valid J316c manifest and blocks M4 contamination" {
+    let good = sample_manifest()
+    let r_good = try validate_manifest(good)
+    assert(r_good.is_ok())
+
+    let leaked = sample_manifest()
+    leaked.linux_prs.push(PrEntry {
+        number: 9060,
+        repo: "aurora-silicon/linux",
+        branch: "pr/drm-aurora-g17p-render-slots-36",
+        base: "main",
+        head_sha: "f2111e97d12e48e406dafef23fe56df3ad11e105",
+        title: "drm/aurora: raise G17P single-pair render slots to 36 (0x24)",
+        tier: "default",
+        status: "MERGEABLE",
+        summary: "M4 Max only"
+    })
+    let r_bad = try validate_manifest(leaked)
+    assert(r_bad.is_err())
+}
+
+test "select_prs respects default, rebase-needed, and exp-272 tiers" {
+    let m = sample_manifest()
+    let def_only = select_prs(m.linux_prs, BuildProfile {})
+    assert(def_only.len() == 2)
+    assert(def_only[0].number == 9064)
+    assert(def_only[1].number == 7347)
+
+    let with_rebase = select_prs(m.linux_prs, BuildProfile { include_rebase: true })
+    assert(with_rebase.len() == 3)
+
+    let with_all = select_prs(m.linux_prs, BuildProfile { include_rebase: true, include_exp272: true })
+    assert(with_all.len() == 4)
+}
+
+test "compose_bootargs keeps s2idle safe by default and layers opt-ins cleanly" {
+    let m = sample_manifest()
+    let base_args = compose_bootargs(m.bootargs, BuildProfile {})
+    assert(base_args.contains("user4k=on"))
+    assert(base_args.contains("brcmfmac.roamoff=1"))
+    assert(base_args.contains("zswap.max_pool_percent=35"))
+    assert(!base_args.contains("apple_sleep.deep=1"))
+    assert(!base_args.contains("appledrm.panel_hdr=1"))
+
+    let opt_args = compose_bootargs(
+        m.bootargs,
+        BuildProfile { enable_hdr: true, deep_sleep_mode: "deep-dryrun", include_exp272: true }
+    )
+    assert(opt_args.contains("appledrm.panel_hdr=1"))
+    assert(opt_args.contains("apple_sleep.deep=1"))
+    assert(opt_args.contains("drm_aurora.g13_g14_support=1"))
+    assert(!opt_args.contains("apple_sleep.untested_commit=1"))
+}
+
+test "generate_build_plan emits persistent ccache and DTB target steps" {
+    let m = sample_manifest()
+    let steps = generate_build_plan(m, BuildProfile { xdr_1000nit: true }, BuilderPaths {}, "overlay")
+    assert(steps.len() == 8)
+    assert(steps[1].command.contains("apple,max-brightness = <1000>"))
+    assert(steps[2].command.contains("ccache clang"))
+    assert(steps[2].command.contains("linux-arm64"))
+    assert(steps[2].command.contains("apple/t6001-j316c.dtb"))
+    assert(steps[5].command.contains("meson setup"))
+    assert(steps[7].command.contains("FRIEND-QUICKSTART.md"))
+    assert(steps[7].command.contains("rollback.sh"))
+}

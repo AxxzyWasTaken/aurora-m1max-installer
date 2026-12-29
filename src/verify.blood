@@ -1,0 +1,184 @@
+namespace m1max_installer
+
+/// Per-PR git dry-run merge verification result.
+@derive(Eq, Show, std.Json)
+pub struct PrMergeReport {
+    pub number: u64
+    pub repo: str
+    pub branch: str
+    pub tier: str
+    pub commits: u64
+    pub individual_ok: bool
+    pub cumulative_ok: bool
+    pub detail: str
+}
+
+/// Aggregate verification result for a repository stack.
+@derive(Eq, Show, std.Json)
+pub struct RepoVerifyReport {
+    pub repo: str
+    pub repo_path: str
+    pub base_ref: str
+    pub base_sha: str
+    pub all_selected_clean: bool
+    pub entries: Vec<PrMergeReport>
+}
+
+@derive(Eq, Show)
+pub struct VerifyError {
+    pub message: str
+}
+
+priv fn exit_code(ex: std.sys.Exit) -> u8 {
+    match ex {
+        .Code { code } => code
+        .Signal { .. } => 128
+        .Unknown => 255
+    }
+}
+
+priv fn run_git(repo_path: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { VerifyError } {
+    let cmd = std.sys.command("git")
+    cmd.cwd = repo_path.clone()
+    cmd.args = args.clone()
+    std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => fail VerifyError { message: "failed to spawn git in $repo_path" }
+    }
+}
+
+priv fn git_rev_parse(repo_path: str, rev: str) -> str needs { std.sys.Process } fails { VerifyError } {
+    let out = run_git(repo_path, ["rev-parse", rev.clone()])?
+    if exit_code(out.status) != 0 {
+        fail VerifyError { message: "git rev-parse '$rev' failed in $repo_path: ${out.stderr.trim()}" }
+    }
+    out.stdout.trim()
+}
+
+priv fn git_object_exists(repo_path: str, sha: str) -> bool needs { std.sys.Process } fails { VerifyError } {
+    let out = run_git(repo_path, ["cat-file", "-t", sha.clone()])?
+    exit_code(out.status) == 0
+}
+
+priv fn extract_conflict_summary(stdout: str) -> str {
+    let found: Vec<str> = []
+    for line in stdout.lines() {
+        if line.contains("CONFLICT") {
+            found.push(line.trim())
+            if found.len() >= 2 {
+                break
+            }
+        }
+    }
+    if found.is_empty() {
+        return "merge-tree conflict"
+    }
+    std.text.join(found, "; ")
+}
+
+/// Runs a read-only `git merge-tree --write-tree` check for every PR in `prs`
+/// against `base_ref`, tracking cumulative mergeability across selected PRs.
+pub fn verify_repo_stack(
+    repo_name: str,
+    repo_path: str,
+    base_ref: str,
+    prs: [PrEntry],
+    profile: BuildProfile
+) -> RepoVerifyReport needs { std.sys.Process } fails { VerifyError } {
+    let base_sha = git_rev_parse(repo_path, base_ref)?
+    let cum_tree = git_rev_parse(repo_path, "$base_sha^{tree}")?
+    let entries: Vec<PrMergeReport> = []
+    let all_selected_clean = true
+
+    for pr in prs {
+        let selected = pr.tier == "default"
+            || (pr.tier == "rebase-needed" && profile.include_rebase)
+            || (pr.tier == "exp-272" && profile.include_exp272)
+
+        if !git_object_exists(repo_path, pr.head_sha)? {
+            if selected {
+                all_selected_clean = false
+            }
+            entries.push(PrMergeReport {
+                number: pr.number,
+                repo: repo_name.clone(),
+                branch: pr.branch.clone(),
+                tier: pr.tier.clone(),
+                commits: 0,
+                individual_ok: false,
+                cumulative_ok: false,
+                detail: "commit ${pr.head_sha} not present locally (run git fetch fork ${pr.branch})"
+            })
+            continue
+        }
+
+        let mb_out = run_git(repo_path, ["merge-base", base_sha.clone(), pr.head_sha.clone()])?
+        if exit_code(mb_out.status) != 0 {
+            if selected {
+                all_selected_clean = false
+            }
+            entries.push(PrMergeReport {
+                number: pr.number,
+                repo: repo_name.clone(),
+                branch: pr.branch.clone(),
+                tier: pr.tier.clone(),
+                commits: 0,
+                individual_ok: false,
+                cumulative_ok: false,
+                detail: "git merge-base failed"
+            })
+            continue
+        }
+        let mb = mb_out.stdout.trim()
+
+        let cnt_out = run_git(repo_path, ["rev-list", "--count", "$mb..${pr.head_sha}"])?
+        let commits: u64 = std.num.parse_u64(cnt_out.stdout.trim()) catch {
+            std.Malformed { .. } => 0
+            std.Overflow { .. } => 0
+        }
+
+        let ind_out = run_git(repo_path, ["merge-tree", "--write-tree", base_sha.clone(), pr.head_sha.clone()])?
+        let ind_ok = exit_code(ind_out.status) == 0
+
+        let cum_ok = ind_ok
+        let detail = if ind_ok { "clean against $base_ref" } else { extract_conflict_summary(ind_out.stdout) }
+
+        if selected {
+            let cum_out = run_git(
+                repo_path,
+                ["merge-tree", "--write-tree", "--merge-base=$mb", cum_tree.clone(), pr.head_sha.clone()]
+            )?
+            if exit_code(cum_out.status) == 0 {
+                let lines = cum_out.stdout.lines()
+                if !lines.is_empty() {
+                    cum_tree = lines[0].trim()
+                }
+                cum_ok = true
+                detail = "clean in cumulative stack"
+            } else {
+                cum_ok = false
+                all_selected_clean = false
+                detail = extract_conflict_summary(cum_out.stdout)
+            }
+        }
+
+        entries.push(PrMergeReport {
+            number: pr.number,
+            repo: repo_name.clone(),
+            branch: pr.branch.clone(),
+            tier: pr.tier.clone(),
+            commits: commits,
+            individual_ok: ind_ok,
+            cumulative_ok: cum_ok,
+            detail: detail
+        })
+    }
+
+    RepoVerifyReport {
+        repo: repo_name.clone(),
+        repo_path: repo_path.clone(),
+        base_ref: base_ref.clone(),
+        base_sha: base_sha,
+        all_selected_clean: all_selected_clean,
+        entries: entries
+    }
+}
